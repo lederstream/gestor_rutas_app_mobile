@@ -9,19 +9,33 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../../context/AuthContext';
 import { useOrders } from '../../context/OrderContext';
-import { COLORS, RADIUS, SPACING } from '../../utils/constants';
+import { COLORS, SPACING } from '../../utils/constants';
 import { hapticSelection } from '../../utils/haptics';
+import { TourAnchor } from '../../presentation/components/TourAnchor';
 
-export type DockTab = 'HOME' | 'MAP' | 'ORDERS' | 'CUSTOMERS' | 'PRODUCTS' | 'MANIFEST' | 'PROFILE';
+export type DockTab =
+  | 'HOME'
+  | 'MAP'
+  | 'ORDERS'
+  | 'CUSTOMERS'
+  | 'PRODUCTS'
+  | 'MANIFEST'
+  | 'PROFILE';
 
 interface FloatingBottomDockProps {
   activeTab: DockTab;
   navigation: any;
+  tourId?: string;
+  onClientTabSelect?: (tab: 'CATALOG' | 'ORDERS') => void;
+  ordersTabTourId?: string;
 }
 
 export const FloatingBottomDock: React.FC<FloatingBottomDockProps> = ({
   activeTab,
   navigation,
+  tourId,
+  onClientTabSelect,
+  ordersTabTourId,
 }) => {
   const { user } = useAuth();
   const { orders, statistics } = useOrders();
@@ -30,7 +44,7 @@ export const FloatingBottomDock: React.FC<FloatingBottomDockProps> = ({
   const isDistributor = user?.role === 'DISTRIBUTOR';
   const isClient = user?.role === 'CLIENT';
 
-  // Badges dinámicos según rol y rubro especializado del distribuidor
+  // Conteo operativo para badges de pestañas
   const pendingDeliveries = useMemo(() => {
     if (isDistributor) {
       const specialty = user?.specialtyCategory || 'WATER';
@@ -43,22 +57,21 @@ export const FloatingBottomDock: React.FC<FloatingBottomDockProps> = ({
     return statistics.pendingOrders + statistics.inTransitOrders;
   }, [isDistributor, user, orders, statistics]);
 
-  // Cantidad de pedidos activos concurrentes para el cliente
   const clientActiveOrdersCount = useMemo(() => {
     if (!isClient || !user) return 0;
     return orders.filter(
       (o) =>
-        (o.customerId === user.customerId ||
-          o.customerName.toLowerCase() === user.name.toLowerCase()) &&
+        (Boolean(user.id && o.userId === user.id) ||
+          Boolean(user.customerId && o.customerId === user.customerId)) &&
         (o.status === 'PENDING' || o.status === 'IN_TRANSIT')
     ).length;
   }, [isClient, user, orders]);
 
-  // 1. TABS PARA EL DISTRIBUIDOR (4 HERRAMIENTAS REALES DE OPERACIÓN EN RUTA)
+  // 1. Distribuidor (4 pestañas enfocadas en operación en calle)
   const distributorTabs = [
     {
       id: 'MAP' as DockTab,
-      label: 'Ruta GPS',
+      label: 'Mapa',
       iconActive: 'navigate',
       iconInactive: 'navigate-outline',
       targetScreen: 'MapRouteScreen',
@@ -66,7 +79,7 @@ export const FloatingBottomDock: React.FC<FloatingBottomDockProps> = ({
     },
     {
       id: 'ORDERS' as DockTab,
-      label: 'Mis Paradas',
+      label: 'Paradas',
       iconActive: 'list',
       iconInactive: 'list-outline',
       targetScreen: 'OrderListScreen',
@@ -82,7 +95,7 @@ export const FloatingBottomDock: React.FC<FloatingBottomDockProps> = ({
     },
     {
       id: 'PROFILE' as DockTab,
-      label: 'Mi Perfil',
+      label: 'Perfil',
       iconActive: 'person',
       iconInactive: 'person-outline',
       targetScreen: 'ProfileScreen',
@@ -90,16 +103,8 @@ export const FloatingBottomDock: React.FC<FloatingBottomDockProps> = ({
     },
   ];
 
-  // 2. TABS PARA EL ADMINISTRADOR (5 BURBUJAS CLAVE: RUTA GPS, PEDIDOS, CLIENTES, CATÁLOGO, MI PERFIL)
+  // 2. Administrador (5 pestañas ordenadas por frecuencia de uso: Pedidos primero, Menú al final)
   const adminTabs = [
-    {
-      id: 'MAP' as DockTab,
-      label: 'Ruta GPS',
-      iconActive: 'navigate',
-      iconInactive: 'navigate-outline',
-      targetScreen: 'MapRouteScreen',
-      badge: 0,
-    },
     {
       id: 'ORDERS' as DockTab,
       label: 'Pedidos',
@@ -107,6 +112,14 @@ export const FloatingBottomDock: React.FC<FloatingBottomDockProps> = ({
       iconInactive: 'receipt-outline',
       targetScreen: 'OrderListScreen',
       badge: statistics.pendingOrders,
+    },
+    {
+      id: 'MAP' as DockTab,
+      label: 'Mapa',
+      iconActive: 'navigate',
+      iconInactive: 'navigate-outline',
+      targetScreen: 'MapRouteScreen',
+      badge: 0,
     },
     {
       id: 'CUSTOMERS' as DockTab,
@@ -126,15 +139,15 @@ export const FloatingBottomDock: React.FC<FloatingBottomDockProps> = ({
     },
     {
       id: 'PROFILE' as DockTab,
-      label: 'Mi Perfil',
-      iconActive: 'person',
-      iconInactive: 'person-outline',
+      label: 'Menú',
+      iconActive: 'grid',
+      iconInactive: 'grid-outline',
       targetScreen: 'ProfileScreen',
       badge: 0,
     },
   ];
 
-  // 3. TABS PARA EL CLIENTE FINAL (4 BURBUJAS: CATÁLOGO, MI PEDIDO, HISTORIAL, MI PERFIL)
+  // 3. Cliente (3 pestañas unificadas entre ClientHomeScreen y ProfileScreen)
   const clientTabs = [
     {
       id: 'PRODUCTS' as DockTab,
@@ -142,30 +155,21 @@ export const FloatingBottomDock: React.FC<FloatingBottomDockProps> = ({
       iconActive: 'cube',
       iconInactive: 'cube-outline',
       targetScreen: 'ClientHomeScreen',
-      params: { tab: 'CATALOG' },
+      params: { tab: 'CATALOG' as const },
       badge: 0,
     },
     {
       id: 'ORDERS' as DockTab,
-      label: 'Mi Pedido',
-      iconActive: 'bicycle',
-      iconInactive: 'bicycle-outline',
-      targetScreen: 'ClientHomeScreen',
-      params: { tab: 'ORDER' },
-      badge: clientActiveOrdersCount,
-    },
-    {
-      id: 'MANIFEST' as DockTab,
-      label: 'Historial',
+      label: 'Pedidos',
       iconActive: 'receipt',
       iconInactive: 'receipt-outline',
       targetScreen: 'ClientHomeScreen',
-      params: { tab: 'HISTORY' },
-      badge: 0,
+      params: { tab: 'ORDERS' as const },
+      badge: clientActiveOrdersCount,
     },
     {
       id: 'PROFILE' as DockTab,
-      label: 'Mi Perfil',
+      label: 'Perfil',
       iconActive: 'person',
       iconInactive: 'person-outline',
       targetScreen: 'ProfileScreen',
@@ -176,6 +180,13 @@ export const FloatingBottomDock: React.FC<FloatingBottomDockProps> = ({
   const currentTabs = isAdmin ? adminTabs : isClient ? clientTabs : distributorTabs;
 
   const handlePressTab = (tab: any) => {
+    if (isClient && onClientTabSelect && tab.params?.tab) {
+      if (tab.id === activeTab) return;
+      hapticSelection();
+      onClientTabSelect(tab.params.tab);
+      return;
+    }
+
     if (tab.id === activeTab && (!tab.params || activeTab === 'PROFILE')) return;
     hapticSelection();
     if (tab.params) {
@@ -185,50 +196,70 @@ export const FloatingBottomDock: React.FC<FloatingBottomDockProps> = ({
     }
   };
 
+  const dockContent = (
+    <View style={styles.dockCapsule}>
+      {currentTabs.map((tab) => {
+        const isActive = tab.id === activeTab;
+
+        const buttonNode = (
+          <TouchableOpacity
+            style={[styles.dockItem, isActive && styles.dockItemActive]}
+            onPress={() => handlePressTab(tab)}
+            activeOpacity={0.78}
+          >
+            <View style={styles.iconWrapper}>
+              <Ionicons
+                name={(isActive ? tab.iconActive : tab.iconInactive) as any}
+                size={18}
+                color={isActive ? COLORS.primary : '#64748B'}
+              />
+
+              {tab.badge > 0 && (
+                <View style={styles.badgePill}>
+                  <Text style={styles.badgeText} maxFontSizeMultiplier={1.1}>
+                    {tab.badge > 99 ? '99+' : tab.badge}
+                  </Text>
+                </View>
+              )}
+            </View>
+
+            <Text
+              style={[
+                styles.tabLabel,
+                isActive ? styles.tabLabelActive : styles.tabLabelInactive,
+              ]}
+              numberOfLines={1}
+              maxFontSizeMultiplier={1.15}
+            >
+              {tab.label}
+            </Text>
+          </TouchableOpacity>
+        );
+
+        if (ordersTabTourId && tab.id === 'ORDERS') {
+          return (
+            <TourAnchor key={tab.id} id={ordersTabTourId} style={{ flex: 1 }}>
+              {buttonNode}
+            </TourAnchor>
+          );
+        }
+
+        return <React.Fragment key={tab.id}>{buttonNode}</React.Fragment>;
+      })}
+    </View>
+  );
+
   return (
     <View style={styles.dockOuterContainer} pointerEvents="box-none">
-      {/* Máscara de protección inferior: previene que el texto al hacer scroll se trasluzca */}
       <View style={styles.dockBackdropMask} pointerEvents="none" />
 
-      <View style={styles.dockCapsule}>
-        {currentTabs.map((tab) => {
-          const isActive = tab.id === activeTab;
-
-          return (
-            <TouchableOpacity
-              key={tab.id}
-              style={[styles.dockItem, isActive && styles.dockItemActive]}
-              onPress={() => handlePressTab(tab)}
-              activeOpacity={0.78}
-            >
-              <View style={styles.iconWrapper}>
-                <Ionicons
-                  name={(isActive ? tab.iconActive : tab.iconInactive) as any}
-                  size={18}
-                  color={isActive ? COLORS.primary : '#64748B'}
-                />
-
-                {/* Badge de notificación */}
-                {tab.badge > 0 && (
-                  <View style={styles.badgePill}>
-                    <Text style={styles.badgeText}>{tab.badge > 99 ? '99+' : tab.badge}</Text>
-                  </View>
-                )}
-              </View>
-
-              <Text
-                style={[
-                  styles.tabLabel,
-                  isActive ? styles.tabLabelActive : styles.tabLabelInactive,
-                ]}
-                numberOfLines={1}
-              >
-                {tab.label}
-              </Text>
-            </TouchableOpacity>
-          );
-        })}
-      </View>
+      {tourId ? (
+        <TourAnchor id={tourId} style={{ width: '100%', maxWidth: 390 }}>
+          {dockContent}
+        </TourAnchor>
+      ) : (
+        dockContent
+      )}
     </View>
   );
 };
@@ -239,7 +270,7 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     bottom: 0,
-    paddingBottom: Platform.OS === 'ios' ? 14 : 4,
+    paddingBottom: Platform.OS === 'ios' ? 14 : 6,
     paddingTop: 2,
     alignItems: 'center',
     justifyContent: 'center',
@@ -251,7 +282,7 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     bottom: 0,
-    height: Platform.OS === 'ios' ? 76 : 60,
+    height: Platform.OS === 'ios' ? 76 : 62,
     backgroundColor: 'rgba(248, 250, 252, 0.94)',
     borderTopWidth: 1,
     borderTopColor: 'rgba(226, 232, 240, 0.7)',
@@ -262,13 +293,12 @@ const styles = StyleSheet.create({
     justifyContent: 'space-around',
     width: '100%',
     maxWidth: 390,
-    height: 52,
+    height: 54,
     backgroundColor: '#FFFFFF',
-    borderRadius: 26,
+    borderRadius: 27,
     paddingHorizontal: 6,
     borderWidth: 1,
     borderColor: '#E2E8F0',
-    // Sombra (Sombra suave)
     shadowColor: '#0F172A',
     shadowOffset: { width: 0, height: 4 },
     shadowOpacity: 0.1,
@@ -277,10 +307,10 @@ const styles = StyleSheet.create({
   },
   dockItem: {
     flex: 1,
-    height: 42,
+    height: 44,
     alignItems: 'center',
     justifyContent: 'center',
-    borderRadius: 21,
+    borderRadius: 22,
     paddingHorizontal: 2,
   },
   dockItemActive: {
@@ -294,9 +324,9 @@ const styles = StyleSheet.create({
     height: 22,
   },
   tabLabel: {
-    fontSize: 9,
+    fontSize: 9.5,
     marginTop: 1,
-    letterSpacing: -0.2,
+    letterSpacing: -0.1,
   },
   tabLabelActive: {
     color: COLORS.primary,

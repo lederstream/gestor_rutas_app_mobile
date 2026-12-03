@@ -19,6 +19,7 @@ import { useCustomers } from '../context/CustomerContext';
 import { useOrders } from '../context/OrderContext';
 import { Customer, isB2BCustomer } from '../models/Customer';
 import { COLORS } from '../utils/constants';
+import { buildTelUrl, buildWhatsAppUrl } from '../utils/security';
 import { Header } from '../components/common/Header';
 import { FloatingBottomDock } from '../components/common/FloatingBottomDock';
 
@@ -55,17 +56,24 @@ export const CustomerListScreen: React.FC<Props> = ({ navigation }) => {
 
   // Llamada telefónica
   const handleCall = (phone: string, name: string) => {
-    Linking.openURL(`tel:${phone}`).catch(() => {
+    const telUrl = buildTelUrl(phone);
+    if (!telUrl) {
+      Alert.alert('Teléfono no disponible', 'El número registrado no es válido.');
+      return;
+    }
+    Linking.openURL(telUrl).catch(() => {
       Alert.alert('Contacto', `Llamar a ${name}: ${phone}`);
     });
   };
 
   // WhatsApp
   const handleWhatsApp = (phone: string, name: string) => {
-    const cleanPhone = phone.replace(/\D/g, '');
-    const prefix = cleanPhone.length === 9 ? '51' : '';
-    const message = encodeURIComponent(`Hola ${name}, le saludamos de Gestor de Rutas.`);
-    Linking.openURL(`https://wa.me/${prefix}${cleanPhone}?text=${message}`).catch(() => {
+    const waUrl = buildWhatsAppUrl(phone, `Hola ${name}, te saludamos de Gestor de Rutas.`);
+    if (!waUrl) {
+      Alert.alert('WhatsApp no disponible', 'El número registrado no es válido.');
+      return;
+    }
+    Linking.openURL(waUrl).catch(() => {
       Alert.alert('WhatsApp', `Enviar mensaje a ${phone}`);
     });
   };
@@ -141,7 +149,7 @@ export const CustomerListScreen: React.FC<Props> = ({ navigation }) => {
                     isB2B ? styles.segmentBadgeTextB2B : styles.segmentBadgeTextB2C,
                   ]}
                 >
-                  {isB2B ? 'B2B Negocio' : 'B2C Hogar'}
+                  {isB2B ? 'Negocio' : 'Hogar'}
                 </Text>
               </View>
 
@@ -152,12 +160,12 @@ export const CustomerListScreen: React.FC<Props> = ({ navigation }) => {
 
               {hasGps ? (
                 <View style={styles.gpsBadgeSuccess}>
-                  <Text style={{ fontSize: 10 }}>📍</Text>
+                  <Ionicons name="navigate-circle" size={11} color="#059669" />
                   <Text style={styles.gpsBadgeText}>GPS Listo</Text>
                 </View>
               ) : (
                 <View style={styles.gpsBadgeNone}>
-                  <Text style={{ fontSize: 10 }}>⚪</Text>
+                  <Ionicons name="ellipse-outline" size={10} color="#64748B" />
                   <Text style={styles.gpsBadgeNoneText}>Sin GPS</Text>
                 </View>
               )}
@@ -186,7 +194,7 @@ export const CustomerListScreen: React.FC<Props> = ({ navigation }) => {
         {/* Dirección y Referencia */}
         <View style={styles.addressSection}>
           <View style={styles.detailRow}>
-            <Text style={{ fontSize: 13 }}>🏠</Text>
+            <Ionicons name="location-outline" size={14} color={COLORS.primary} />
             <Text style={styles.addressText} numberOfLines={2}>
               {item.deliveryAddress}
             </Text>
@@ -194,7 +202,7 @@ export const CustomerListScreen: React.FC<Props> = ({ navigation }) => {
 
           {item.addressReference ? (
             <View style={[styles.detailRow, { marginTop: 4 }]}>
-              <Text style={{ fontSize: 13 }}>ℹ️</Text>
+              <Ionicons name="information-circle-outline" size={14} color={COLORS.textSecondary} />
               <Text style={styles.referenceText} numberOfLines={1}>
                 Ref: {item.addressReference}
               </Text>
@@ -203,7 +211,7 @@ export const CustomerListScreen: React.FC<Props> = ({ navigation }) => {
 
           {item.notes ? (
             <View style={[styles.detailRow, { marginTop: 4 }]}>
-              <Text style={{ fontSize: 13 }}>📝</Text>
+              <Ionicons name="document-text-outline" size={14} color={COLORS.textMuted} />
               <Text style={styles.notesText} numberOfLines={1}>
                 {item.notes}
               </Text>
@@ -218,7 +226,7 @@ export const CustomerListScreen: React.FC<Props> = ({ navigation }) => {
               style={styles.callButton}
               onPress={() => handleCall(item.phone, item.name)}
             >
-              <Text style={{ fontSize: 12 }}>📞</Text>
+              <Ionicons name="call-outline" size={13} color={COLORS.primary} />
               <Text style={styles.callButtonText}>{item.phone}</Text>
             </TouchableOpacity>
 
@@ -226,7 +234,7 @@ export const CustomerListScreen: React.FC<Props> = ({ navigation }) => {
               style={styles.waButton}
               onPress={() => handleWhatsApp(item.phone, item.name)}
             >
-              <Text style={{ fontSize: 14 }}>💬</Text>
+              <Ionicons name="logo-whatsapp" size={15} color="#16A34A" />
             </TouchableOpacity>
           </View>
 
@@ -235,7 +243,7 @@ export const CustomerListScreen: React.FC<Props> = ({ navigation }) => {
             onPress={() => handleCreateOrder(item)}
             activeOpacity={0.8}
           >
-            <Text style={{ fontSize: 13 }}>📦</Text>
+            <Ionicons name="add-circle-outline" size={14} color="#FFFFFF" />
             <Text style={styles.newOrderButtonText}>Crear Pedido</Text>
           </TouchableOpacity>
         </View>
@@ -253,24 +261,24 @@ export const CustomerListScreen: React.FC<Props> = ({ navigation }) => {
   };
 
   return (
-    <SafeAreaView style={styles.safeArea}>
+    <SafeAreaView style={styles.safeArea} edges={['top']}>
       <StatusBar barStyle="dark-content" backgroundColor={COLORS.surface} />
-      
+
       <Header
-        title="Mis Clientes"
-        showBackButton={true}
-        onBackPress={() => navigation.goBack()}
-        rightActionIcon={isAdmin ? "person-add" : undefined}
+        title="Clientes"
+        subtitle={`${filteredCustomers.length} ${filteredCustomers.length === 1 ? 'registrado' : 'registrados'}`}
+        showBackButton={false}
+        rightActionIcon={isAdmin ? 'person-add' : undefined}
         onRightActionPress={isAdmin ? () => navigation.navigate('CustomerFormScreen') : undefined}
       />
 
-      {/* Buscador y Resumen */}
+      {/* Buscador */}
       <View style={styles.searchContainer}>
         <View style={styles.searchBar}>
           <Ionicons name="search" size={18} color={COLORS.textMuted} />
           <TextInput
             style={styles.searchInput}
-            placeholder="Buscar por cliente, teléfono o distrito..."
+            placeholder="Buscar cliente, teléfono o distrito..."
             placeholderTextColor={COLORS.textMuted}
             value={searchQuery}
             onChangeText={setSearchQuery}
@@ -281,13 +289,6 @@ export const CustomerListScreen: React.FC<Props> = ({ navigation }) => {
               <Ionicons name="close-circle" size={18} color={COLORS.textMuted} />
             </TouchableOpacity>
           )}
-        </View>
-
-        <View style={styles.statsBar}>
-          <Text style={styles.statsText}>
-            {filteredCustomers.length}{' '}
-            {filteredCustomers.length === 1 ? 'cliente encontrado' : 'clientes registrados'}
-          </Text>
         </View>
       </View>
 

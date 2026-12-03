@@ -16,6 +16,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { Ionicons } from '@expo/vector-icons';
 import { RootStackParamList } from '../navigation/RootNavigator';
+import { useAuth } from '../context/AuthContext';
 import { useOrders } from '../context/OrderContext';
 import { useCustomers } from '../context/CustomerContext';
 import { useProducts } from '../context/ProductContext';
@@ -37,20 +38,29 @@ import { hapticImpact, hapticNotification, hapticSelection } from '../utils/hapt
 import { Header } from '../components/common/Header';
 import { CustomInput } from '../components/common/CustomInput';
 import { LocationPickerModal } from '../components/common/LocationPickerModal';
+import { EvidencePickerCard } from '../presentation/components/EvidencePickerCard';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'CreateOrderScreen'>;
 
 export const CreateOrderScreen: React.FC<Props> = ({ route, navigation }) => {
+  const { user } = useAuth();
+  const isClient = user?.role === 'CLIENT';
   const { addOrder } = useOrders();
   const { customers, getCustomerById, addCustomer } = useCustomers();
   const { products } = useProducts();
 
-  // Paso actual del asistente (1: Cliente, 2: Productos, 3: Cobro y Confirmar)
-  const [currentStep, setCurrentStep] = useState<1 | 2 | 3>(1);
+  // Paso actual del asistente (para CLIENT se omite el paso 1 de selección de clientes)
+  const [currentStep, setCurrentStep] = useState<1 | 2 | 3>(() => {
+    if (user?.role === 'CLIENT') {
+      const hasPrefill = Boolean((route?.params as any)?.prefilledProductName);
+      return hasPrefill ? 3 : 2;
+    }
+    return 1;
+  });
 
-  
+
   // PASO 1: CLIENTE
-  
+
   const [clientMode, setClientMode] = useState<'EXISTING' | 'MANUAL'>('EXISTING');
   const [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(null);
   const [customerSearch, setCustomerSearch] = useState('');
@@ -71,9 +81,9 @@ export const CreateOrderScreen: React.FC<Props> = ({ route, navigation }) => {
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [manualItemErrors, setManualItemErrors] = useState<Record<string, string>>({});
 
-  
+
   // PASO 2: PRODUCTOS
-  
+
   const [orderItems, setOrderItems] = useState<OrderItem[]>([]);
   const [productCategoryFilter, setProductCategoryFilter] = useState<string>('ALL');
   const [showManualItemForm, setShowManualItemForm] = useState(false);
@@ -81,24 +91,55 @@ export const CreateOrderScreen: React.FC<Props> = ({ route, navigation }) => {
   const [manualItemPrice, setManualItemPrice] = useState('');
   const [manualItemUnit, setManualItemUnit] = useState('Unidad');
 
-  
+
   // PASO 3: PAGO Y DESPACHO
-  
+
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('CASH');
   const [cashAmountGiven, setCashAmountGiven] = useState('');
   const [priority, setPriority] = useState<OrderPriority>('NORMAL');
   const [scheduledTime, setScheduledTime] = useState('');
   const [notes, setNotes] = useState('');
+  const [evidenceUri, setEvidenceUri] = useState<string | undefined>(undefined);
 
-  // Auto-seleccionar cliente inicial si viene en la navegación
+  // Auto-seleccionar datos propios para CLIENT o cliente inicial para operadores + producto prellenado
   useEffect(() => {
-    const initialCustId = route?.params?.initialCustomerId;
-    if (initialCustId) {
-      applyCustomerData(initialCustId);
-    } else if (customers.length > 0 && !selectedCustomerId && !customerName) {
-      applyCustomerData(customers[0].id);
+    if (isClient && user) {
+      setSelectedCustomerId(user.customerId || null);
+      setCustomerName(user.name || 'Cliente');
+      setCustomerPhone(user.phone || '');
+      setDeliveryAddress(user.deliveryAddress || 'Dirección registrada');
+      setDistrict(user.district || 'Tacna (Cercado)');
+      setAddressReference(user.addressReference || '');
+      setLatitude(user.latitude);
+      setLongitude(user.longitude);
+      setClientMode('MANUAL');
+    } else {
+      const initialCustId = route?.params?.initialCustomerId;
+      if (initialCustId) {
+        applyCustomerData(initialCustId);
+      } else if (customers.length > 0 && !selectedCustomerId && !customerName) {
+        applyCustomerData(customers[0].id);
+      }
     }
-  }, [route?.params?.initialCustomerId, customers]);
+
+    // Prellenado de producto cuando proviene del catálogo externo
+    const prefilledName = (route?.params as any)?.prefilledProductName;
+    const prefilledPrice = (route?.params as any)?.prefilledProductPrice;
+    if (prefilledName && prefilledPrice !== undefined) {
+      setOrderItems([
+        {
+          id: `rest_${Date.now()}`,
+          name: prefilledName,
+          quantity: 1,
+          unitPrice: Number(prefilledPrice),
+          unit: 'Unidad',
+        },
+      ]);
+      if (isClient) {
+        setCurrentStep(3);
+      }
+    }
+  }, [route?.params, customers, isClient, user]);
 
   const applyCustomerData = (custId: string) => {
     const client = getCustomerById(custId);
@@ -316,6 +357,15 @@ export const CreateOrderScreen: React.FC<Props> = ({ route, navigation }) => {
 
   const handlePrevStep = () => {
     hapticSelection();
+    if (isClient) {
+      const hasPrefill = Boolean((route?.params as any)?.prefilledProductName);
+      if (currentStep === 3 && !hasPrefill) {
+        setCurrentStep(2);
+      } else {
+        navigation.goBack();
+      }
+      return;
+    }
     if (currentStep === 3) setCurrentStep(2);
     else if (currentStep === 2) setCurrentStep(1);
     else navigation.goBack();
@@ -324,6 +374,13 @@ export const CreateOrderScreen: React.FC<Props> = ({ route, navigation }) => {
   // Envío final del pedido
   const handleFinalSubmit = () => {
     if (!customerName.trim() || !deliveryAddress.trim()) {
+      if (isClient) {
+        Alert.alert(
+          'Completa tu dirección',
+          'Registra tu nombre y dirección de entrega en tu Perfil antes de confirmar tu pedido.'
+        );
+        return;
+      }
       setCurrentStep(1);
       validateStep1();
       return;
@@ -391,6 +448,7 @@ export const CreateOrderScreen: React.FC<Props> = ({ route, navigation }) => {
     const newOrder: Order = {
       id: `ord-${Date.now()}`,
       orderCode: newOrderCode,
+      userId: user?.id,
       customerId: linkedCustomerId,
       customerName: customerName.trim(),
       customerPhone: customerPhone.trim(),
@@ -410,29 +468,46 @@ export const CreateOrderScreen: React.FC<Props> = ({ route, navigation }) => {
       longitude: finalLng,
       amountPaid: givenCash,
       changeDue: change,
+      evidenceUri,
+      synced: false,
+      syncStatus: 'PENDING',
       createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
     };
 
     addOrder(newOrder);
     hapticNotification('success');
 
-    Alert.alert(
-      '¡Pedido Creado con Éxito! 🎉',
-      `Se registró el despacho ${newOrderCode} para ${customerName} por ${formatCurrency(totalAmount)}.`,
-      [
-        {
-          text: '🗺️ Ver en Mapa GPS',
-          onPress: () => {
-            navigation.replace('MapRouteScreen', { highlightOrderId: newOrder.id });
+    if (isClient) {
+      Alert.alert(
+        '¡Pedido confirmado!',
+        `Registramos tu pedido ${newOrderCode} por ${formatCurrency(totalAmount)}. Puedes seguir su entrega desde Mis Pedidos.`,
+        [
+          {
+            text: 'Ver mis pedidos',
+            onPress: () => navigation.navigate('ClientHomeScreen', { tab: 'ORDERS' }),
           },
-        },
-        {
-          text: '📦 Ir a Lista de Pedidos',
-          onPress: () => navigation.goBack(),
-          style: 'cancel',
-        },
-      ]
-    );
+        ]
+      );
+    } else {
+      Alert.alert(
+        '¡Pedido creado con éxito!',
+        `Se registró el despacho ${newOrderCode} para ${customerName} por ${formatCurrency(totalAmount)}.`,
+        [
+          {
+            text: 'Ver en Mapa',
+            onPress: () => {
+              navigation.replace('MapRouteScreen', { highlightOrderId: newOrder.id });
+            },
+          },
+          {
+            text: 'Ir a Lista de Pedidos',
+            onPress: () => navigation.goBack(),
+            style: 'cancel',
+          },
+        ]
+      );
+    }
   };
 
   return (
@@ -440,40 +515,48 @@ export const CreateOrderScreen: React.FC<Props> = ({ route, navigation }) => {
       <StatusBar barStyle="dark-content" backgroundColor={COLORS.surface} />
 
       <Header
-        title="Generar Nuevo Pedido"
-        subtitle={`Paso ${currentStep} de 3 • ${
-          currentStep === 1
-            ? 'Destinatario'
-            : currentStep === 2
-            ? 'Productos y Carga'
-            : 'Cobro y Despacho'
-        }`}
+        title={isClient ? 'Confirmar Pedido' : 'Generar Nuevo Pedido'}
+        subtitle={
+          isClient
+            ? `Paso ${currentStep === 2 ? 1 : 2} de 2 • ${currentStep === 2 ? 'Elige tus productos' : 'Pago y confirmación'
+            }`
+            : `Paso ${currentStep} de 3 • ${currentStep === 1
+              ? 'Destinatario'
+              : currentStep === 2
+                ? 'Productos y Carga'
+                : 'Cobro y Despacho'
+            }`
+        }
         showBackButton={true}
         onBackPress={handlePrevStep}
       />
 
-      {/* Indicador Visual de Progreso (Paso 1 - 2 - 3) */}
+      {/* Indicador Visual de Progreso */}
       <View style={styles.stepperBar}>
-        <View style={styles.stepItem}>
-          <View
-            style={[
-              styles.stepCircle,
-              currentStep >= 1 && styles.stepCircleActive,
-              currentStep > 1 && styles.stepCircleDone,
-            ]}
-          >
-            {currentStep > 1 ? (
-              <Ionicons name="checkmark" size={14} color="#FFFFFF" />
-            ) : (
-              <Text style={styles.stepNumberText}>1</Text>
-            )}
-          </View>
-          <Text style={[styles.stepLabel, currentStep === 1 && styles.stepLabelActive]}>
-            Cliente
-          </Text>
-        </View>
+        {!isClient && (
+          <>
+            <View style={styles.stepItem}>
+              <View
+                style={[
+                  styles.stepCircle,
+                  currentStep >= 1 && styles.stepCircleActive,
+                  currentStep > 1 && styles.stepCircleDone,
+                ]}
+              >
+                {currentStep > 1 ? (
+                  <Ionicons name="checkmark" size={14} color="#FFFFFF" />
+                ) : (
+                  <Text style={styles.stepNumberText}>1</Text>
+                )}
+              </View>
+              <Text style={[styles.stepLabel, currentStep === 1 && styles.stepLabelActive]}>
+                Cliente
+              </Text>
+            </View>
 
-        <View style={[styles.stepLine, currentStep >= 2 && styles.stepLineActive]} />
+            <View style={[styles.stepLine, currentStep >= 2 && styles.stepLineActive]} />
+          </>
+        )}
 
         <View style={styles.stepItem}>
           <View
@@ -492,7 +575,7 @@ export const CreateOrderScreen: React.FC<Props> = ({ route, navigation }) => {
                   currentStep < 2 && { color: COLORS.textMuted },
                 ]}
               >
-                2
+                {isClient ? '1' : '2'}
               </Text>
             )}
           </View>
@@ -516,11 +599,11 @@ export const CreateOrderScreen: React.FC<Props> = ({ route, navigation }) => {
                 currentStep < 3 && { color: COLORS.textMuted },
               ]}
             >
-              3
+              {isClient ? '2' : '3'}
             </Text>
           </View>
           <Text style={[styles.stepLabel, currentStep === 3 && styles.stepLabelActive]}>
-            Cobro
+            {isClient ? 'Pago y envío' : 'Cobro'}
           </Text>
         </View>
       </View>
@@ -620,7 +703,7 @@ export const CreateOrderScreen: React.FC<Props> = ({ route, navigation }) => {
                             </Text>
                           </View>
                           <Text style={styles.customerCardPhone}>
-                            📞 {selectedCustomerObj.phone} • {isB2BCustomer(selectedCustomerObj) ? 'B2B Negocio' : 'B2C Hogar'}
+                            📞 {selectedCustomerObj.phone} • {isB2BCustomer(selectedCustomerObj) ? 'Negocio' : 'Hogar'}
                           </Text>
                         </View>
                         <TouchableOpacity
@@ -690,7 +773,7 @@ export const CreateOrderScreen: React.FC<Props> = ({ route, navigation }) => {
                             <View style={{ flex: 1 }}>
                               <Text style={styles.customerPickName}>{cust.name}</Text>
                               <Text style={styles.customerPickSub}>
-                                {cust.phone} • {cust.district} • {isB2BCustomer(cust) ? 'B2B' : 'B2C'}
+                                {cust.phone} • {cust.district} • {isB2BCustomer(cust) ? 'Negocio' : 'Hogar'}
                               </Text>
                             </View>
                             <Ionicons name="chevron-forward" size={18} color={COLORS.textMuted} />
@@ -701,11 +784,11 @@ export const CreateOrderScreen: React.FC<Props> = ({ route, navigation }) => {
                   )}
                 </View>
               ) : (
-                /* Formulario Manual con Validaciones Visuales en Rojo */
+                /* Formulario Manual */
                 <View style={styles.manualFormCard}>
                   <CustomInput
-                    label="Nombre Completo o Razón Social"
-                    placeholder="Ej. Bodega Don Lucho"
+                    label="Nombre o negocio"
+                    placeholder="Bodega Don Lucho"
                     value={customerName}
                     onChangeText={(text) => {
                       setCustomerName(text);
@@ -717,8 +800,8 @@ export const CreateOrderScreen: React.FC<Props> = ({ route, navigation }) => {
                   />
 
                   <CustomInput
-                    label="Teléfono Celular / WhatsApp"
-                    placeholder="Ej. 987654321"
+                    label="Celular"
+                    placeholder="987654321"
                     value={customerPhone}
                     onChangeText={(text) => {
                       setCustomerPhone(text);
@@ -732,8 +815,8 @@ export const CreateOrderScreen: React.FC<Props> = ({ route, navigation }) => {
                   />
 
                   <CustomInput
-                    label="Ciudad o Distrito"
-                    placeholder="Ej. Tacna, Pocollay, Gregorio Albarracín..."
+                    label="Distrito"
+                    placeholder="Tacna, Pocollay..."
                     value={district}
                     onChangeText={(text) => {
                       setDistrict(text);
@@ -745,8 +828,8 @@ export const CreateOrderScreen: React.FC<Props> = ({ route, navigation }) => {
                   />
 
                   <CustomInput
-                    label="Dirección Exacta de Entrega"
-                    placeholder="Ej. Av. Bolognesi 845"
+                    label="Dirección"
+                    placeholder="Av. Bolognesi 845"
                     value={deliveryAddress}
                     onChangeText={(text) => {
                       setDeliveryAddress(text);
@@ -758,8 +841,8 @@ export const CreateOrderScreen: React.FC<Props> = ({ route, navigation }) => {
                   />
 
                   <CustomInput
-                    label="Referencia (Opcional)"
-                    placeholder="Ej. Frente al parque, puerta blanca"
+                    label="Referencia"
+                    placeholder="Frente al parque, puerta blanca"
                     value={addressReference}
                     onChangeText={setAddressReference}
                     icon="navigate-outline"
@@ -1034,7 +1117,7 @@ export const CreateOrderScreen: React.FC<Props> = ({ route, navigation }) => {
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
                     <TextInput
                       style={[styles.formInput, { flex: 1, marginBottom: 0 }]}
-                      placeholder="¿Con cuánto paga el cliente? (Ej. 100)"
+                      placeholder="Monto con el que paga"
                       placeholderTextColor={COLORS.textMuted}
                       value={cashAmountGiven}
                       onChangeText={setCashAmountGiven}
@@ -1050,52 +1133,65 @@ export const CreateOrderScreen: React.FC<Props> = ({ route, navigation }) => {
                 </View>
               )}
 
-              {/* Prioridad de Entrega */}
-              <Text style={[styles.stepSectionHeader, { marginTop: 18 }]}>Prioridad de Entrega</Text>
-              <View style={styles.prioritySelectorRow}>
-                {(['NORMAL', 'HIGH', 'URGENT'] as OrderPriority[]).map((p) => {
-                  const cfg = PRIORITY_CONFIG[p];
-                  const isSelected = priority === p;
-                  return (
-                    <TouchableOpacity
-                      key={p}
-                      style={[
-                        styles.prioritySelectBtn,
-                        isSelected && { backgroundColor: cfg.color, borderColor: cfg.color },
-                      ]}
-                      onPress={() => {
-                        setPriority(p);
-                        hapticSelection();
-                      }}
-                      activeOpacity={0.8}
-                    >
-                      <Ionicons
-                        name={cfg.icon as any}
-                        size={16}
-                        color={isSelected ? '#FFFFFF' : cfg.color}
-                      />
-                      <Text
-                        style={[
-                          styles.prioritySelectBtnText,
-                          isSelected && { color: '#FFFFFF', fontWeight: '800' },
-                        ]}
-                      >
-                        {cfg.label}
-                      </Text>
-                    </TouchableOpacity>
-                  );
-                })}
-              </View>
+              {/* Prioridad de Entrega (solo operadores) */}
+              {!isClient && (
+                <>
+                  <Text style={[styles.stepSectionHeader, { marginTop: 18 }]}>Prioridad de Entrega</Text>
+                  <View style={styles.prioritySelectorRow}>
+                    {(['NORMAL', 'HIGH', 'URGENT'] as OrderPriority[]).map((p) => {
+                      const cfg = PRIORITY_CONFIG[p];
+                      const isSelected = priority === p;
+                      return (
+                        <TouchableOpacity
+                          key={p}
+                          style={[
+                            styles.prioritySelectBtn,
+                            isSelected && { backgroundColor: cfg.color, borderColor: cfg.color },
+                          ]}
+                          onPress={() => {
+                            setPriority(p);
+                            hapticSelection();
+                          }}
+                          activeOpacity={0.8}
+                        >
+                          <Ionicons
+                            name={cfg.icon as any}
+                            size={16}
+                            color={isSelected ? '#FFFFFF' : cfg.color}
+                          />
+                          <Text
+                            style={[
+                              styles.prioritySelectBtnText,
+                              isSelected && { color: '#FFFFFF', fontWeight: '800' },
+                            ]}
+                          >
+                            {cfg.label}
+                          </Text>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </View>
+                </>
+              )}
 
-              {/* Observaciones Rápidas */}
-              <Text style={[styles.stepSectionHeader, { marginTop: 18 }]}>Instrucciones de Entrega</Text>
+              {/* Notas */}
+              <Text style={[styles.stepSectionHeader, { marginTop: 18 }]}>Notas de entrega</Text>
               <TextInput
                 style={[styles.formInput, { height: 70, textAlignVertical: 'top' }]}
-                placeholder="Instrucciones para el distribuidor (Ej: llamar al llegar, dejar en recepción)"
+                placeholder="Llamar al llegar, dejar en recepción..."
                 placeholderTextColor={COLORS.textMuted}
                 value={notes}
                 onChangeText={setNotes}
+                maxLength={240}
                 multiline
+              />
+
+              {/* Foto o comprobante */}
+              <EvidencePickerCard
+                localUri={evidenceUri}
+                onImageSelected={(uri) => setEvidenceUri(uri)}
+                onImageRemoved={() => setEvidenceUri(undefined)}
+                title="Foto o comprobante (opcional)"
               />
             </View>
           )}

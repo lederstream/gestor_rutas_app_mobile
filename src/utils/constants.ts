@@ -13,6 +13,7 @@ export const COLORS = {
   surface: '#FFFFFF',        // Card background
   surfaceElevated: '#FFFFFF',
   border: '#E2E8F0',         // Subtle border
+  borderLight: '#F1F5F9',
   borderFocus: '#94A3B8',
 
   // Typography
@@ -281,4 +282,22 @@ export const TOUCH_TARGET = {
   buttonHeight: 52,
   compactHeight: 40,
 };
+
+export const SHADOWS = {
+  card: {
+    shadowColor: '#0F172A',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.06,
+    shadowRadius: 6,
+    elevation: 2,
+  },
+  bottomSheet: {
+    shadowColor: '#0F172A',
+    shadowOffset: { width: 0, height: -3 },
+    shadowOpacity: 0.08,
+    shadowRadius: 8,
+    elevation: 8,
+  },
+};
+
 

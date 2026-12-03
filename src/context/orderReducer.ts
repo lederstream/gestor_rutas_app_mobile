@@ -88,6 +88,9 @@ export function orderReducer(state: OrderState, action: OrderAction): OrderState
               ? deliveredAt || new Date().toISOString()
               : ord.deliveredAt,
             paymentStatus: isDelivered ? 'PAID' : ord.paymentStatus,
+            synced: false,
+            syncStatus: 'PENDING',
+            updatedAt: new Date().toISOString(),
           };
         }),
       };

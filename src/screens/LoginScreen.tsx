@@ -27,11 +27,13 @@ import {
   DISTRICT_COORDINATES,
 } from '../utils/constants';
 import { CustomInput } from '../components/common/CustomInput';
-import { getSavedDistricts } from '../services/districtService';
+import { subscribeSavedDistricts } from '../services/districtService';
+import { FirestoreCatalogService } from '../infrastructure/services/firestoreCatalogService';
+import { evaluatePasswordStrength } from '../utils/security';
 import { hapticImpact, hapticSelection, hapticNotification } from '../utils/haptics';
 
 export const LoginScreen: React.FC = () => {
-  const { login, registerUser } = useAuth();
+  const { login, registerWithEmail, resetPassword } = useAuth();
   const { addCustomer } = useCustomers();
 
   const [identifier, setIdentifier] = useState('');
@@ -39,12 +41,22 @@ export const LoginScreen: React.FC = () => {
   const [showPassword, setShowPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [loginErrors, setLoginErrors] = useState<{ identifier?: string; password?: string }>({});
+  const [failedAttempts, setFailedAttempts] = useState(0);
+  const [cooldownUntil, setCooldownUntil] = useState<number>(0);
 
-  // Estados del Modal de Auto-Registro de Clientes
+  // Estados del Modal de Recuperación de Contraseña
+  const [isResetModalVisible, setIsResetModalVisible] = useState(false);
+  const [resetEmail, setResetEmail] = useState('');
+  const [resetError, setResetError] = useState<string | null>(null);
+  const [isResetSubmitting, setIsResetSubmitting] = useState(false);
+
+  // Estados del Modal de Registro de Clientes
   const [isRegisterModalVisible, setIsRegisterModalVisible] = useState(false);
   const [availableDistricts, setAvailableDistricts] = useState<string[]>(AVAILABLE_DISTRICTS);
   const [isDistrictModalOpen, setIsDistrictModalOpen] = useState(false);
   const [regName, setRegName] = useState('');
+  const [regEmail, setRegEmail] = useState('');
   const [regCustomerType, setRegCustomerType] = useState<CustomerType>('B2C');
   const [regPhone, setRegPhone] = useState('');
   const [regDistrict, setRegDistrict] = useState(AVAILABLE_DISTRICTS[0]);
@@ -54,27 +66,32 @@ export const LoginScreen: React.FC = () => {
   const [regErrors, setRegErrors] = useState<Record<string, string>>({});
   const [isRegSubmitting, setIsRegSubmitting] = useState(false);
 
-  // Cargar distritos dinámicos configurados por el Administrador
+  // Suscripción en tiempo real a distritos configurados por el Administrador
   useEffect(() => {
-    getSavedDistricts().then((dists) => {
+    return subscribeSavedDistricts((dists) => {
       if (dists && dists.length > 0) {
         setAvailableDistricts(dists);
-        setRegDistrict(dists[0]);
+        setRegDistrict((prev) => (dists.includes(prev) ? prev : dists[0]));
       }
     });
   }, []);
 
   const handleRegisterClient = async () => {
     const cleanPhone = regPhone.replace(/\D/g, '');
+    const cleanEmail = regEmail.trim().toLowerCase();
     const errs: Record<string, string> = {};
-    if (!regName.trim()) errs.name = 'Ingresa tu nombre o familia';
+    if (!regName.trim()) errs.name = 'Ingresa tu nombre o razón social';
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      errs.email = 'Ingresa un correo electrónico válido';
+    }
     if (!cleanPhone || cleanPhone.length !== 9) {
       errs.phone = 'Ingresa un celular válido de 9 dígitos';
     }
     if (!regDistrict.trim()) errs.district = 'Selecciona tu distrito en Tacna';
-    if (!regAddress.trim()) errs.address = 'Indica tu dirección exacta de entrega';
-    if (!regPassword.trim() || regPassword.trim().length < 6) {
-      errs.password = 'La contraseña debe tener al menos 6 caracteres o dígitos';
+    if (!regAddress.trim()) errs.address = 'Indica tu dirección exacta';
+    const passStrength = evaluatePasswordStrength(regPassword);
+    if (!passStrength.isValid) {
+      errs.password = passStrength.hint || 'Usa al menos 8 caracteres con letras y números';
     } else if (regPassword !== regConfirmPassword) {
       errs.confirmPassword = 'Las contraseñas no coinciden';
     }
@@ -95,7 +112,7 @@ export const LoginScreen: React.FC = () => {
         longitude: -70.2519,
       };
 
-      // 1. Crear cliente en libreta de clientes
+      // 1. Crear ficha de cliente local
       const newCustomer = addCustomer({
         name: regName.trim(),
         phone: cleanPhone,
@@ -106,34 +123,37 @@ export const LoginScreen: React.FC = () => {
         longitude: coords.longitude,
       });
 
-      // 2. Registrar cuenta de acceso en el sistema de autenticación
-      // Usuario asignado al número de celular
-      const newAccount = {
-        id: `user-cust-${Date.now()}`,
-        username: cleanPhone,
+      // 2. Registrar cuenta de cliente en Firebase Authentication (rol CLIENT fijo)
+      const res = await registerWithEmail({
+        email: cleanEmail,
         password: regPassword.trim(),
         name: regName.trim(),
         phone: cleanPhone,
-        role: 'CLIENT' as const,
         customerId: newCustomer.id,
         deliveryAddress: regAddress.trim(),
         district: regDistrict.trim(),
         latitude: coords.latitude,
         longitude: coords.longitude,
-      };
+        hasConfirmedPin: false,
+      });
 
-      await registerUser(newAccount);
+      if (!res.success) {
+        setRegErrors({ email: res.error || 'No se pudo completar el registro.' });
+        return;
+      }
 
-      // 3. Autenticación inmediata
-      await login(newAccount.username, newAccount.password);
+      if (res.user?.id) {
+        FirestoreCatalogService.upsertCustomer(newCustomer, res.user.id).catch(() => {});
+      }
+
       setIsRegisterModalVisible(false);
       hapticNotification('success');
       Alert.alert(
-        '¡Registro Exitoso!',
-        `¡Bienvenido ${newAccount.name}! Tu cuenta de cliente ha sido activada y ya puedes solicitar despachos.`
+        'Cuenta creada',
+        `¡Bienvenido, ${regName.trim()}! Ya puedes hacer tus pedidos.`
       );
     } catch {
-      Alert.alert('Error', 'No se pudo completar el registro del cliente.');
+      Alert.alert('Error', 'No se pudo completar el registro de la cuenta.');
     } finally {
       setIsRegSubmitting(false);
     }
@@ -142,27 +162,88 @@ export const LoginScreen: React.FC = () => {
   const handleLogin = async () => {
     setErrorMessage(null);
 
-    if (!identifier.trim()) {
-      setErrorMessage('Ingresa tu nombre de usuario o correo electrónico.');
-      return;
-    }
-    if (!password.trim()) {
-      setErrorMessage('Ingresa tu contraseña de acceso.');
+    const now = Date.now();
+    if (cooldownUntil > now) {
+      const secs = Math.ceil((cooldownUntil - now) / 1000);
+      setErrorMessage(`Espera ${secs}s antes de intentar nuevamente.`);
+      hapticNotification('warning');
       return;
     }
 
+    const fieldErrs: { identifier?: string; password?: string } = {};
+
+    if (!identifier.trim()) {
+      fieldErrs.identifier = 'Ingresa tu correo electrónico registrado.';
+    } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(identifier.trim())) {
+      fieldErrs.identifier = 'Ingresa un correo electrónico válido.';
+    }
+    if (!password.trim()) {
+      fieldErrs.password = 'Ingresa tu contraseña de acceso.';
+    }
+
+    if (Object.keys(fieldErrs).length > 0) {
+      setLoginErrors(fieldErrs);
+      hapticNotification('error');
+      return;
+    }
+
+    setLoginErrors({});
     setIsLoading(true);
     hapticImpact('light');
 
     try {
       const result = await login(identifier, password);
       if (!result.success) {
-        setErrorMessage(result.error || 'Credenciales incorrectas.');
+        const nextFails = failedAttempts + 1;
+        setFailedAttempts(nextFails);
+        if (nextFails >= 5) {
+          setCooldownUntil(Date.now() + 15000);
+          setFailedAttempts(0);
+          setErrorMessage('Demasiados intentos fallidos. Espera 15 segundos.');
+        } else {
+          setErrorMessage(result.error || 'Credenciales incorrectas.');
+        }
+      } else {
+        setFailedAttempts(0);
+        setCooldownUntil(0);
       }
     } catch {
       setErrorMessage('Ocurrió un error inesperado al iniciar sesión.');
     } finally {
       setIsLoading(false);
+    }
+  };
+
+  const handleOpenResetModal = () => {
+    hapticImpact('light');
+    setResetEmail(identifier.trim());
+    setResetError(null);
+    setIsResetModalVisible(true);
+  };
+
+  const handleSendPasswordReset = async () => {
+    const clean = resetEmail.trim().toLowerCase();
+    if (!clean || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) {
+      setResetError('Ingresa un correo electrónico válido.');
+      hapticNotification('error');
+      return;
+    }
+
+    setResetError(null);
+    setIsResetSubmitting(true);
+    try {
+      const res = await resetPassword(clean);
+      if (res.success) {
+        setIsResetModalVisible(false);
+        Alert.alert(
+          'Revisa tu correo',
+          'Si el correo está registrado, recibirás un enlace para crear una nueva contraseña.'
+        );
+      } else {
+        setResetError(res.error || 'No se pudo enviar el enlace.');
+      }
+    } finally {
+      setIsResetSubmitting(false);
     }
   };
 
@@ -186,16 +267,13 @@ export const LoginScreen: React.FC = () => {
             </View>
             <Text style={styles.appName}>Gestor de Rutas</Text>
             <Text style={styles.appTagline}>
-              Sistema Integral de Logística y Portal de Clientes
+              Pedidos y entregas en un solo lugar
             </Text>
           </View>
 
           {/* Tarjeta Principal de Inicio de Sesión */}
           <View style={styles.loginCard}>
             <Text style={styles.cardHeaderTitle}>Iniciar Sesión</Text>
-            <Text style={styles.cardHeaderSubtitle}>
-              Ingresa tus credenciales para acceder a tu panel correspondiente
-            </Text>
 
             {/* Mensaje de Error si aplica */}
             {errorMessage && (
@@ -205,49 +283,72 @@ export const LoginScreen: React.FC = () => {
               </View>
             )}
 
-            {/* Campo: Usuario / Celular / Correo */}
-            <Text style={styles.inputLabel}>Usuario, Celular o Correo</Text>
-            <View style={styles.inputWrapper}>
+            {/* Campo: Correo Electrónico */}
+            <Text style={styles.inputLabel}>Correo</Text>
+            <View
+              style={[
+                styles.inputWrapper,
+                loginErrors.identifier ? styles.inputWrapperError : undefined,
+              ]}
+            >
               <Ionicons
-                name="person-outline"
+                name="mail-outline"
                 size={20}
-                color={COLORS.textSecondary}
+                color={loginErrors.identifier ? COLORS.danger : COLORS.textSecondary}
                 style={styles.inputIcon}
               />
               <TextInput
                 style={styles.textInput}
-                placeholder="Ingresa tu celular, usuario o correo"
+                placeholder="correo@ejemplo.com"
                 placeholderTextColor={COLORS.textMuted}
                 value={identifier}
                 onChangeText={(val) => {
                   setIdentifier(val);
                   if (errorMessage) setErrorMessage(null);
+                  if (loginErrors.identifier) {
+                    setLoginErrors((p) => ({ ...p, identifier: undefined }));
+                  }
                 }}
+                keyboardType="email-address"
                 autoCapitalize="none"
                 autoCorrect={false}
+                returnKeyType="next"
               />
             </View>
+            {loginErrors.identifier ? (
+              <Text style={styles.regErrorTextHelper}>{loginErrors.identifier}</Text>
+            ) : null}
 
             {/* Campo: Contraseña */}
-            <Text style={styles.inputLabel}>Contraseña de Acceso</Text>
-            <View style={styles.inputWrapper}>
+            <Text style={styles.inputLabel}>Contraseña</Text>
+            <View
+              style={[
+                styles.inputWrapper,
+                loginErrors.password ? styles.inputWrapperError : undefined,
+              ]}
+            >
               <Ionicons
                 name="lock-closed-outline"
                 size={20}
-                color={COLORS.textSecondary}
+                color={loginErrors.password ? COLORS.danger : COLORS.textSecondary}
                 style={styles.inputIcon}
               />
               <TextInput
                 style={styles.textInput}
-                placeholder="Ingresa tu contraseña"
+                placeholder="Tu contraseña"
                 placeholderTextColor={COLORS.textMuted}
                 value={password}
                 onChangeText={(val) => {
                   setPassword(val);
                   if (errorMessage) setErrorMessage(null);
+                  if (loginErrors.password) {
+                    setLoginErrors((p) => ({ ...p, password: undefined }));
+                  }
                 }}
                 secureTextEntry={!showPassword}
                 autoCapitalize="none"
+                returnKeyType="done"
+                onSubmitEditing={handleLogin}
               />
               <TouchableOpacity
                 style={styles.passwordToggleBtn}
@@ -261,6 +362,17 @@ export const LoginScreen: React.FC = () => {
                 />
               </TouchableOpacity>
             </View>
+            {loginErrors.password ? (
+              <Text style={styles.regErrorTextHelper}>{loginErrors.password}</Text>
+            ) : null}
+
+            <TouchableOpacity
+              style={{ alignSelf: 'flex-end', marginTop: 8 }}
+              onPress={handleOpenResetModal}
+              activeOpacity={0.7}
+            >
+              <Text style={styles.registerActionLink}>¿Olvidaste tu contraseña?</Text>
+            </TouchableOpacity>
 
             {/* Botón Principal de Acceso */}
             <TouchableOpacity
@@ -273,7 +385,7 @@ export const LoginScreen: React.FC = () => {
                 <ActivityIndicator size="small" color="#FFFFFF" />
               ) : (
                 <>
-                  <Text style={styles.submitButtonText}>Ingresar al Sistema</Text>
+                  <Text style={styles.submitButtonText}>Ingresar</Text>
                   <Ionicons name="arrow-forward" size={18} color="#FFFFFF" />
                 </>
               )}
@@ -281,7 +393,7 @@ export const LoginScreen: React.FC = () => {
 
             {/* Enlace Limpio para Nuevos Clientes */}
             <View style={styles.registerLinkRow}>
-              <Text style={styles.registerPromptText}>¿No tienes una cuenta?</Text>
+              <Text style={styles.registerPromptText}>¿Nuevo por aquí?</Text>
               <TouchableOpacity
                 onPress={() => {
                   hapticImpact('light');
@@ -289,7 +401,7 @@ export const LoginScreen: React.FC = () => {
                 }}
                 activeOpacity={0.7}
               >
-                <Text style={styles.registerActionLink}>Regístrate como cliente</Text>
+                <Text style={styles.registerActionLink}>Crear cuenta</Text>
               </TouchableOpacity>
             </View>
           </View>
@@ -311,7 +423,7 @@ export const LoginScreen: React.FC = () => {
             <View style={styles.regModalHeader}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <Ionicons name="person-add" size={20} color={COLORS.primary} />
-                <Text style={styles.regModalTitle}>Registro de Nuevo Cliente</Text>
+                <Text style={styles.regModalTitle}>Crear cuenta</Text>
               </View>
               <TouchableOpacity
                 onPress={() => setIsRegisterModalVisible(false)}
@@ -328,22 +440,42 @@ export const LoginScreen: React.FC = () => {
             >
               {/* Nombre Completo */}
               <CustomInput
-                label="Nombre Completo (Titular o Familia)"
-                placeholder="Ej. Juan Pérez / Familia Gómez"
+                label="Nombre o negocio"
+                placeholder="Ej. Juan Pérez"
                 value={regName}
                 onChangeText={(t) => {
                   setRegName(t);
                   if (regErrors.name) setRegErrors((p) => ({ ...p, name: '' }));
                 }}
+                maxLength={80}
                 required
                 icon="person-outline"
                 error={regErrors.name}
+                returnKeyType="next"
               />
 
-              {/* Teléfono / Celular (Será su Usuario de Login) */}
+              {/* Correo Electrónico */}
               <CustomInput
-                label="Teléfono Celular (Será tu Usuario de Acceso)"
-                placeholder="Ej. 987654321"
+                label="Correo"
+                placeholder="nombre@correo.com"
+                value={regEmail}
+                onChangeText={(t) => {
+                  setRegEmail(t);
+                  if (regErrors.email) setRegErrors((p) => ({ ...p, email: '' }));
+                }}
+                keyboardType="email-address"
+                autoCapitalize="none"
+                maxLength={100}
+                required
+                icon="mail-outline"
+                error={regErrors.email}
+                returnKeyType="next"
+              />
+
+              {/* Teléfono / Celular */}
+              <CustomInput
+                label="Celular"
+                placeholder="987654321"
                 value={regPhone}
                 onChangeText={(t) => {
                   setRegPhone(t);
@@ -354,11 +486,12 @@ export const LoginScreen: React.FC = () => {
                 required
                 icon="call-outline"
                 error={regErrors.phone}
+                returnKeyType="next"
               />
 
-              {/* Distrito con Combobox Elegante */}
+              {/* Distrito */}
               <Text style={styles.comboboxLabel}>
-                Distrito de Entrega en Tacna <Text style={{ color: COLORS.danger }}>*</Text>
+                Distrito <Text style={{ color: COLORS.danger }}>*</Text>
               </Text>
               <TouchableOpacity
                 style={[styles.districtComboboxPill, regErrors.district ? styles.districtComboboxError : undefined]}
@@ -371,7 +504,7 @@ export const LoginScreen: React.FC = () => {
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
                   <Ionicons name="location" size={17} color={COLORS.primary} />
                   <Text style={styles.districtComboboxValue}>
-                    {regDistrict || 'Selecciona un distrito'}
+                    {regDistrict || 'Elige tu distrito'}
                   </Text>
                 </View>
                 <Ionicons name="chevron-down" size={17} color="#64748B" />
@@ -382,37 +515,65 @@ export const LoginScreen: React.FC = () => {
 
               {/* Dirección de Entrega */}
               <CustomInput
-                label="Dirección de Entrega Exacta"
-                placeholder="Ej. Av. Bolognesi 845, Mz. B Lote 12"
+                label="Dirección"
+                placeholder="Av. Bolognesi 845"
                 value={regAddress}
                 onChangeText={(t) => {
                   setRegAddress(t);
                   if (regErrors.address) setRegErrors((p) => ({ ...p, address: '' }));
                 }}
+                maxLength={140}
                 required
                 icon="home-outline"
                 error={regErrors.address}
+                returnKeyType="next"
               />
 
-              {/* Contraseña */}
+              {/* Contraseña con indicador de fortaleza */}
               <CustomInput
-                label="Contraseña de Acceso (Mínimo 6 dígitos)"
-                placeholder="Crea tu clave o PIN de 6 dígitos"
+                label="Contraseña"
+                placeholder="Mínimo 8 caracteres (letras y números)"
                 value={regPassword}
                 onChangeText={(t) => {
                   setRegPassword(t);
                   if (regErrors.password) setRegErrors((p) => ({ ...p, password: '' }));
                 }}
+                maxLength={64}
                 required
                 secureTextEntry
                 icon="lock-closed-outline"
                 error={regErrors.password}
+                returnKeyType="next"
+                containerStyle={{ marginBottom: regPassword.length > 0 ? 6 : 16 }}
               />
+              {regPassword.length > 0 ? (() => {
+                const st = evaluatePasswordStrength(regPassword);
+                return (
+                  <View style={{ marginBottom: 14 }}>
+                    <View style={{ flexDirection: 'row', gap: 6, marginBottom: 4 }}>
+                      {[1, 2, 3].map((bar) => (
+                        <View
+                          key={bar}
+                          style={{
+                            flex: 1,
+                            height: 4,
+                            borderRadius: 2,
+                            backgroundColor: st.score >= bar ? st.color : '#E2E8F0',
+                          }}
+                        />
+                      ))}
+                    </View>
+                    <Text style={{ fontSize: 11.5, fontWeight: '600', color: st.color }}>
+                      Seguridad: {st.label}{st.hint ? ` · ${st.hint}` : ''}
+                    </Text>
+                  </View>
+                );
+              })() : null}
 
               {/* Confirmación de Contraseña */}
               <CustomInput
-                label="Confirmar Contraseña"
-                placeholder="Repite tu clave o PIN de 6 dígitos"
+                label="Confirmar contraseña"
+                placeholder="Repite tu contraseña"
                 value={regConfirmPassword}
                 onChangeText={(t) => {
                   setRegConfirmPassword(t);
@@ -422,6 +583,8 @@ export const LoginScreen: React.FC = () => {
                 secureTextEntry
                 icon="shield-checkmark-outline"
                 error={regErrors.confirmPassword}
+                returnKeyType="done"
+                onSubmitEditing={handleRegisterClient}
               />
 
               {/* Botón de Confirmación */}
@@ -436,7 +599,7 @@ export const LoginScreen: React.FC = () => {
                 ) : (
                   <>
                     <Ionicons name="checkmark-circle" size={18} color="#FFFFFF" />
-                    <Text style={styles.confirmRegBtnText}>Completar Registro y Entrar</Text>
+                    <Text style={styles.confirmRegBtnText}>Crear cuenta y entrar</Text>
                   </>
                 )}
               </TouchableOpacity>
@@ -510,6 +673,68 @@ export const LoginScreen: React.FC = () => {
           </View>
         </View>
       </Modal>
+
+      {/* Modal de Recuperación de Contraseña */}
+      <Modal
+        visible={isResetModalVisible}
+        transparent={true}
+        animationType="fade"
+        onRequestClose={() => setIsResetModalVisible(false)}
+      >
+        <KeyboardAvoidingView
+          style={styles.regModalOverlay}
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        >
+          <View style={[styles.regModalCard, { maxHeight: '55%' }]}>
+            <View style={styles.regModalHeader}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <Ionicons name="mail-open-outline" size={20} color={COLORS.primary} />
+                <Text style={styles.regModalTitle}>Recuperar contraseña</Text>
+              </View>
+              <TouchableOpacity
+                onPress={() => setIsResetModalVisible(false)}
+                hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+              >
+                <Ionicons name="close" size={22} color={COLORS.textSecondary} />
+              </TouchableOpacity>
+            </View>
+
+            <View style={{ padding: SPACING.md }}>
+              <CustomInput
+                label="Correo"
+                placeholder="correo@ejemplo.com"
+                value={resetEmail}
+                onChangeText={(t) => {
+                  setResetEmail(t);
+                  if (resetError) setResetError(null);
+                }}
+                keyboardType="email-address"
+                autoCapitalize="none"
+                icon="mail-outline"
+                error={resetError || undefined}
+                returnKeyType="done"
+                onSubmitEditing={handleSendPasswordReset}
+              />
+
+              <TouchableOpacity
+                style={[styles.confirmRegBtn, isResetSubmitting && styles.confirmRegBtnDisabled]}
+                onPress={handleSendPasswordReset}
+                disabled={isResetSubmitting}
+                activeOpacity={0.88}
+              >
+                {isResetSubmitting ? (
+                  <ActivityIndicator size="small" color="#FFFFFF" />
+                ) : (
+                  <>
+                    <Ionicons name="send" size={16} color="#FFFFFF" />
+                    <Text style={styles.confirmRegBtnText}>Enviar enlace</Text>
+                  </>
+                )}
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
     </SafeAreaView>
   );
 };
@@ -551,6 +776,32 @@ const styles = StyleSheet.create({
     marginTop: 4,
     paddingHorizontal: 20,
     lineHeight: 18,
+  },
+  authProviderPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    marginTop: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: RADIUS.full,
+    borderWidth: 1,
+  },
+  authProviderPillCloud: {
+    backgroundColor: '#ECFDF5',
+    borderColor: '#A7F3D0',
+  },
+  authProviderPillLocal: {
+    backgroundColor: '#F1F5F9',
+    borderColor: '#CBD5E1',
+  },
+  authProviderPillText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  inputWrapperError: {
+    borderColor: COLORS.danger,
+    backgroundColor: '#FEF2F2',
   },
   loginCard: {
     backgroundColor: COLORS.surface,

@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState, useCallback } from 'react';
 import {
   View,
   Text,
@@ -8,18 +8,30 @@ import {
   Alert,
   StatusBar,
   Share,
+  Modal,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
+import { useFocusEffect } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
 import { RootStackParamList } from '../navigation/RootNavigator';
 import { useAuth } from '../context/AuthContext';
 import { useOrders } from '../context/OrderContext';
-import { COLORS } from '../utils/constants';
+import { useProducts } from '../context/ProductContext';
+import { COLORS, RADIUS } from '../utils/constants';
 import { formatCurrency } from '../utils/formatters';
 import { Header } from '../components/common/Header';
 import { CustomButton } from '../components/common/CustomButton';
 import { FloatingBottomDock } from '../components/common/FloatingBottomDock';
+import { QuickStreetSaleModal } from '../presentation/components/QuickStreetSaleModal';
+import {
+  calculateActiveTruckPayloadKg,
+  getDriverAllowedCategories,
+} from '../domain/services/dispatchEngine';
+import {
+  TruckShiftInventory,
+  truckInventoryService,
+} from '../infrastructure/services/truckInventoryService';
 import { hapticImpact, hapticNotification, hapticSelection } from '../utils/haptics';
 
 type Props = NativeStackScreenProps<
@@ -29,9 +41,32 @@ type Props = NativeStackScreenProps<
 
 export const RouteSummaryModalOrScreen: React.FC<Props> = ({ navigation }) => {
   const { user } = useAuth();
-  const { orders, statistics, getOrdersForUser, getStatisticsForUser } = useOrders();
+  const { orders, addOrder, getOrdersForUser, getStatisticsForUser } = useOrders();
+  const { products } = useProducts();
 
   const isDistributor = user?.role === 'DISTRIBUTOR';
+  const [shiftInventory, setShiftInventory] = useState<TruckShiftInventory | null>(null);
+  const [isStockModalVisible, setIsStockModalVisible] = useState(false);
+  const [draftStock, setDraftStock] = useState<Record<string, number>>({});
+  const [isStreetSaleOpen, setIsStreetSaleOpen] = useState(false);
+
+  useFocusEffect(
+    useCallback(() => {
+      if (user?.id) {
+        truckInventoryService.loadInventory(user.id).then(setShiftInventory).catch(() => {});
+      }
+    }, [user?.id])
+  );
+
+  // Productos aplicables a esta unidad (todos para Admin, rubros habilitados para Distribuidor)
+  const truckEligibleProducts = useMemo(() => {
+    if (!user || !isDistributor) return products;
+    const allowed = getDriverAllowedCategories(user);
+    const filtered = products.filter((p) => allowed.includes(p.category));
+    return filtered.length > 0 ? filtered : products;
+  }, [products, user, isDistributor]);
+
+  const vehicleMaxKg = user?.maxWeightKg && user.maxWeightKg > 0 ? user.maxWeightKg : 800;
 
   // Órdenes dinámicas del usuario según su rol y rubro (100% coherentes)
   const manifestOrders = useMemo(() => {
@@ -92,27 +127,26 @@ export const RouteSummaryModalOrScreen: React.FC<Props> = ({ navigation }) => {
     return Array.from(itemMap.values());
   }, [manifestOrders]);
 
-  // Estimación de peso total de carga física en kg (para no exceder capacidad del vehículo)
+  // Peso físico REAL que sigue arriba del vehículo (solo PENDING e IN_TRANSIT, excluye ya entregados)
   const estimatedPayloadKg = useMemo(() => {
-    let weight = 0;
-    manifestOrders.forEach((o) => {
-      if (o.status !== 'CANCELLED') {
-        o.items.forEach((item) => {
-          const name = item.name.toLowerCase();
-          const qty = item.quantity;
-          if (name.includes('20l')) weight += qty * 20;
-          else if (name.includes('7l')) weight += qty * 7;
-          else if (name.includes('10kg') || name.includes('10k')) weight += qty * 15;
-          else if (name.includes('45kg') || name.includes('45k')) weight += qty * 65;
-          else if (name.includes('50kg')) weight += qty * 50;
-          else if (name.includes('15kg')) weight += qty * 15;
-          else if (name.includes('4l')) weight += qty * 4.5;
-          else weight += qty * 2;
-        });
-      }
-    });
-    return Math.round(weight);
-  }, [manifestOrders]);
+    return calculateActiveTruckPayloadKg(manifestOrders, products);
+  }, [manifestOrders, products]);
+
+  const payloadPercent = Math.min(100, Math.round((estimatedPayloadKg / vehicleMaxKg) * 100));
+
+  const handleOpenStockLoader = () => {
+    hapticImpact('light');
+    setDraftStock({ ...(shiftInventory?.initialStock || {}) });
+    setIsStockModalVisible(true);
+  };
+
+  const handleSaveInitialStock = async () => {
+    if (!user?.id) return;
+    hapticNotification('success');
+    const saved = await truckInventoryService.setInitialStock(user.id, draftStock);
+    setShiftInventory(saved);
+    setIsStockModalVisible(false);
+  };
 
   // Cash and Digital Collections Breakdown
   const financialBreakdown = useMemo(() => {
@@ -131,52 +165,57 @@ export const RouteSummaryModalOrScreen: React.FC<Props> = ({ navigation }) => {
     return { cash, yape, cardOrBank };
   }, [manifestOrders]);
 
-  // Share / Export Manifest
+  // Share / Export Manifest (cierre diario completo)
   const handleShareManifest = async () => {
     const textLines = [
-      '📋 *HOJA DE RUTA Y MANIFIESTO - GESTOR DE RUTAS*',
+      '*CIERRE DE CAJA Y HOJA DE RUTA - GESTOR DE RUTAS*',
       `Fecha: ${new Date().toLocaleDateString('es-PE')}`,
-      `Total Despachos: ${userStats.totalOrders} pedidos`,
-      `Entregados: ${userStats.deliveredOrders} | En Ruta: ${userStats.inTransitOrders}`,
+      `Total pedidos: ${userStats.totalOrders} | Completados: ${userStats.deliveredOrders} | En ruta: ${userStats.inTransitOrders}`,
       `Efectividad: ${userStats.completedDeliveriesRate}%`,
       '',
-      '📦 *CARGA ACTIVA EN VEHÍCULO:*',
-      ...manifestRouteLoad.map(
-        (load) => `• ${load.label.split('(')[0]}: ${load.totalQuantity} ${load.unit}`
-      ),
+      '*DESGLOSE DE COBRANZA:*',
+      `• Efectivo: ${formatCurrency(financialBreakdown.cash)}`,
+      `• Yape / Plin: ${formatCurrency(financialBreakdown.yape)}`,
+      `• POS / Transferencia: ${formatCurrency(financialBreakdown.cardOrBank)}`,
+      `• Total recaudado: ${formatCurrency(userStats.totalRevenue)}`,
+      `• Por cobrar en calle: ${formatCurrency(userStats.pendingCollection)}`,
       '',
-      '💰 *LIQUIDACIÓN ECONÓMICA:*',
-      `Total Recaudado: ${formatCurrency(userStats.totalRevenue)}`,
-      `Por Cobrar en Calle: ${formatCurrency(userStats.pendingCollection)}`,
+      `*ENVASES RETORNADOS:* ${totalReturnedContainers} unidades`,
+      ...(manifestRouteLoad.length > 0
+        ? [
+            '',
+            '*CARGA ACTIVA EN VEHÍCULO:*',
+            ...manifestRouteLoad.map(
+              (load) => `• ${load.label.split('(')[0]}: ${load.totalQuantity} ${load.unit}`
+            ),
+          ]
+        : []),
     ];
 
     try {
       await Share.share({
         message: textLines.join('\n'),
-        title: 'Manifiesto de Ruta - Gestor de Rutas',
+        title: 'Cierre de Caja - Gestor de Rutas',
       });
     } catch {
       Alert.alert(
-        'Manifiesto Generado',
-        'El resumen de ruta fue copiado para su distribución.'
+        'Resumen listo',
+        'No se pudo abrir el menú para compartir en este dispositivo.'
       );
     }
   };
 
   const handleCloseShift = () => {
     Alert.alert(
-      'Cierre de Turno Logístico',
-      `¿Deseas cerrar la jornada actual?\nTotal Entregados: ${statistics.deliveredOrders}\nRecaudación: ${formatCurrency(statistics.totalRevenue)}`,
+      'Cierre de turno',
+      `Entregas completadas: ${userStats.deliveredOrders}\nRecaudación: ${formatCurrency(userStats.totalRevenue)}`,
       [
-        { text: 'Continuar Ruta', style: 'cancel' },
+        { text: 'Seguir en ruta', style: 'cancel' },
         {
-          text: 'Confirmar Cierre',
+          text: 'Confirmar cierre',
           onPress: () => {
-            Alert.alert(
-              '¡Turno Finalizado!',
-              'Los datos han quedado consolidados en la memoria de operaciones.'
-            );
-            navigation.navigate('WelcomeScreen');
+            Alert.alert('Turno cerrado', 'Resumen del día registrado correctamente.');
+            navigation.navigate(isDistributor ? 'MapRouteScreen' : 'OrderListScreen');
           },
         },
       ]
@@ -187,13 +226,13 @@ export const RouteSummaryModalOrScreen: React.FC<Props> = ({ navigation }) => {
     <SafeAreaView style={styles.safeArea} edges={['top']}>
       <StatusBar barStyle="dark-content" backgroundColor={COLORS.surface} />
       <Header
-        title={isDistributor ? 'Manifiesto de Carga' : 'Manifiesto y Hoja de Ruta'}
+        title={isDistributor ? 'Mi Carga' : 'Liquidación y carga'}
         subtitle={
           isDistributor
-            ? user?.specialtyLabel || 'Distribuidor de Agua Purificada'
-            : 'Consolidado de carga, flota y liquidación'
+            ? user?.specialtyLabel || 'Resumen de jornada'
+            : 'Consolidado del día'
         }
-        showBackButton={true}
+        showBackButton={!isDistributor}
         onBackPress={() => navigation.goBack()}
         rightActionIcon="share-social-outline"
         onRightActionPress={handleShareManifest}
@@ -279,13 +318,27 @@ export const RouteSummaryModalOrScreen: React.FC<Props> = ({ navigation }) => {
             })}
           </View>
 
-          {/* Peso estimado y envases retornables */}
+          {/* Peso activo real vs capacidad del vehículo + envases retornables */}
           <View style={styles.loadSummaryExtraRow}>
-            <View style={styles.weightBadge}>
-              <Ionicons name="scale-outline" size={15} color="#0284C7" />
-              <Text style={styles.weightBadgeText}>
-                Peso Estimado: ~{estimatedPayloadKg} kg a bordo
-              </Text>
+            <View style={{ width: '100%', gap: 5 }}>
+              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                <View style={styles.weightBadge}>
+                  <Ionicons name="scale-outline" size={15} color="#0284C7" />
+                  <Text style={styles.weightBadgeText}>
+                    A bordo: {estimatedPayloadKg} / {vehicleMaxKg} kg ({payloadPercent}%)
+                  </Text>
+                </View>
+              </View>
+              <View style={{ height: 6, backgroundColor: '#E2E8F0', borderRadius: 3, overflow: 'hidden' }}>
+                <View
+                  style={{
+                    width: `${Math.max(3, payloadPercent)}%`,
+                    height: '100%',
+                    backgroundColor:
+                      payloadPercent >= 90 ? '#DC2626' : payloadPercent >= 70 ? '#D97706' : '#059669',
+                  }}
+                />
+              </View>
             </View>
 
             {totalReturnedContainers > 0 && (
@@ -297,6 +350,133 @@ export const RouteSummaryModalOrScreen: React.FC<Props> = ({ navigation }) => {
               </View>
             )}
           </View>
+        </View>
+
+        {/* Stock a Bordo del Turno y Venta al Paso (Autoventa) */}
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+          <Text style={[styles.sectionTitle, { marginBottom: 0 }]}>
+            Stock a bordo y venta al paso
+          </Text>
+          <TouchableOpacity
+            onPress={handleOpenStockLoader}
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 4,
+              backgroundColor: '#EFF6FF',
+              paddingHorizontal: 10,
+              paddingVertical: 5,
+              borderRadius: 999,
+            }}
+          >
+            <Ionicons name="add-circle-outline" size={14} color={COLORS.primary} />
+            <Text style={{ fontSize: 11.5, fontWeight: '700', color: COLORS.primary }}>
+              Cargar stock
+            </Text>
+          </TouchableOpacity>
+        </View>
+
+        <View style={styles.loadCard}>
+          {shiftInventory && truckInventoryService.hasLoadedShiftStock(shiftInventory) ? (
+            <View style={{ gap: 8, marginBottom: 12 }}>
+              {truckEligibleProducts
+                .filter((p) => (shiftInventory.initialStock[p.id] || 0) > 0)
+                .map((p) => {
+                  const loaded = shiftInventory.initialStock[p.id] || 0;
+                  const remaining = truckInventoryService.getRemainingUnits(shiftInventory, p.id);
+                  return (
+                    <View
+                      key={p.id}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        paddingVertical: 6,
+                        borderBottomWidth: 1,
+                        borderBottomColor: '#F1F5F9',
+                      }}
+                    >
+                      <View style={{ flex: 1 }}>
+                        <Text style={{ fontSize: 13, fontWeight: '700', color: COLORS.textPrimary }}>
+                          {p.name}
+                        </Text>
+                        <Text style={{ fontSize: 11, color: COLORS.textSecondary }}>
+                          Cargaste {loaded} · Vendidos/entregados: {loaded - remaining}
+                        </Text>
+                      </View>
+                      <View
+                        style={{
+                          backgroundColor: remaining <= 2 ? '#FEE2E2' : '#ECFDF5',
+                          paddingHorizontal: 9,
+                          paddingVertical: 4,
+                          borderRadius: 999,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 11.5,
+                            fontWeight: '800',
+                            color: remaining <= 2 ? '#B91C1C' : '#047857',
+                          }}
+                        >
+                          {remaining} libres
+                        </Text>
+                      </View>
+                    </View>
+                  );
+                })}
+            </View>
+          ) : (
+            <Text style={{ fontSize: 12, color: COLORS.textSecondary, marginBottom: 12 }}>
+              Carga con cuántas unidades sales hoy para saber al instante cuánto te queda libre cuando te llamen clientes.
+            </Text>
+          )}
+
+          {shiftInventory && shiftInventory.streetSalesCount > 0 && (
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                backgroundColor: '#FFFBEB',
+                borderWidth: 1,
+                borderColor: '#FDE68A',
+                borderRadius: RADIUS.sm,
+                paddingHorizontal: 10,
+                paddingVertical: 8,
+                marginBottom: 12,
+              }}
+            >
+              <Text style={{ fontSize: 12, fontWeight: '700', color: '#92400E' }}>
+                Ventas al paso hoy: {shiftInventory.streetSalesCount}
+              </Text>
+              <Text style={{ fontSize: 12.5, fontWeight: '900', color: '#B45309' }}>
+                {formatCurrency(shiftInventory.streetSalesTotal)}
+              </Text>
+            </View>
+          )}
+
+          <TouchableOpacity
+            style={{
+              backgroundColor: '#D97706',
+              borderRadius: RADIUS.md,
+              paddingVertical: 11,
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 7,
+            }}
+            onPress={() => {
+              hapticImpact('medium');
+              setIsStreetSaleOpen(true);
+            }}
+            activeOpacity={0.85}
+          >
+            <Ionicons name="flash" size={16} color="#FFFFFF" />
+            <Text style={{ color: '#FFFFFF', fontSize: 13.5, fontWeight: '800' }}>
+              Registrar venta al paso
+            </Text>
+          </TouchableOpacity>
         </View>
 
         {/* Geographical Route Breakdown by District */}
@@ -388,7 +568,7 @@ export const RouteSummaryModalOrScreen: React.FC<Props> = ({ navigation }) => {
         {/* Action Controls */}
         <View style={styles.actionsContainer}>
           <CustomButton
-            title="Compartir Hoja de Ruta"
+            title="Compartir cierre de caja"
             icon="share-social-outline"
             size="md"
             variant="outline"
@@ -407,8 +587,192 @@ export const RouteSummaryModalOrScreen: React.FC<Props> = ({ navigation }) => {
         </View>
       </ScrollView>
 
-      {/* Floating Dock - Burbujas Flotantes de Navegación */}
-      <FloatingBottomDock activeTab="MANIFEST" navigation={navigation} />
+      {/* Modal: Cargar stock inicial del turno en el vehículo */}
+      <Modal
+        visible={isStockModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setIsStockModalVisible(false)}
+      >
+        <View
+          style={{
+            flex: 1,
+            backgroundColor: 'rgba(15, 23, 42, 0.55)',
+            justifyContent: 'flex-end',
+          }}
+        >
+          <View
+            style={{
+              backgroundColor: COLORS.surface,
+              borderTopLeftRadius: RADIUS.xl,
+              borderTopRightRadius: RADIUS.xl,
+              padding: 18,
+              maxHeight: '82%',
+            }}
+          >
+            <View
+              style={{
+                flexDirection: 'row',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                marginBottom: 12,
+              }}
+            >
+              <View>
+                <Text style={{ fontSize: 16, fontWeight: '800', color: COLORS.textPrimary }}>
+                  Carga inicial del turno
+                </Text>
+                <Text style={{ fontSize: 11.5, color: COLORS.textSecondary }}>
+                  Indica cuántas unidades subiste al vehículo hoy
+                </Text>
+              </View>
+              <TouchableOpacity onPress={() => setIsStockModalVisible(false)}>
+                <Ionicons name="close-circle" size={24} color={COLORS.textMuted} />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView showsVerticalScrollIndicator={false} style={{ maxHeight: 340 }}>
+              {truckEligibleProducts.map((prod) => {
+                const qty = draftStock[prod.id] || 0;
+                return (
+                  <View
+                    key={prod.id}
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      paddingVertical: 10,
+                      borderBottomWidth: 1,
+                      borderBottomColor: '#F1F5F9',
+                    }}
+                  >
+                    <View style={{ flex: 1, marginRight: 8 }}>
+                      <Text style={{ fontSize: 13, fontWeight: '700', color: COLORS.textPrimary }}>
+                        {prod.name}
+                      </Text>
+                      <Text style={{ fontSize: 11, color: COLORS.textSecondary }}>
+                        {prod.unit} {prod.weightKg ? `· ${prod.weightKg} kg` : ''}
+                      </Text>
+                    </View>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <TouchableOpacity
+                        style={{
+                          width: 30,
+                          height: 30,
+                          borderRadius: 8,
+                          backgroundColor: '#F1F5F9',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                        onPress={() => {
+                          hapticSelection();
+                          setDraftStock((prev) => ({
+                            ...prev,
+                            [prod.id]: Math.max(0, (prev[prod.id] || 0) - 1),
+                          }));
+                        }}
+                      >
+                        <Ionicons name="remove" size={16} color={COLORS.textPrimary} />
+                      </TouchableOpacity>
+                      <Text
+                        style={{
+                          minWidth: 28,
+                          textAlign: 'center',
+                          fontSize: 14,
+                          fontWeight: '800',
+                          color: COLORS.textPrimary,
+                        }}
+                      >
+                        {qty}
+                      </Text>
+                      <TouchableOpacity
+                        style={{
+                          width: 30,
+                          height: 30,
+                          borderRadius: 8,
+                          backgroundColor: '#EFF6FF',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                        onPress={() => {
+                          hapticSelection();
+                          setDraftStock((prev) => ({
+                            ...prev,
+                            [prod.id]: (prev[prod.id] || 0) + 1,
+                          }));
+                        }}
+                      >
+                        <Ionicons name="add" size={16} color={COLORS.primary} />
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={{
+                          paddingHorizontal: 8,
+                          height: 30,
+                          borderRadius: 8,
+                          backgroundColor: '#DBEAFE',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                        onPress={() => {
+                          hapticImpact('light');
+                          setDraftStock((prev) => ({
+                            ...prev,
+                            [prod.id]: (prev[prod.id] || 0) + 5,
+                          }));
+                        }}
+                      >
+                        <Text style={{ fontSize: 11.5, fontWeight: '800', color: COLORS.primary }}>
+                          +5
+                        </Text>
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+                );
+              })}
+            </ScrollView>
+
+            <TouchableOpacity
+              style={{
+                marginTop: 14,
+                backgroundColor: COLORS.primary,
+                borderRadius: RADIUS.md,
+                paddingVertical: 13,
+                alignItems: 'center',
+              }}
+              onPress={handleSaveInitialStock}
+            >
+              <Text style={{ color: '#FFFFFF', fontSize: 14, fontWeight: '800' }}>
+                Guardar carga del turno
+              </Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Modal: Venta al paso rápida */}
+      <QuickStreetSaleModal
+        visible={isStreetSaleOpen}
+        user={user}
+        products={products}
+        inventory={shiftInventory}
+        onClose={() => setIsStreetSaleOpen(false)}
+        onSaleRecorded={(createdOrder, updatedInv) => {
+          addOrder(createdOrder);
+          setShiftInventory(updatedInv);
+          setIsStreetSaleOpen(false);
+          Alert.alert(
+            'Venta al paso registrada',
+            `${createdOrder.items[0]?.quantity}x ${createdOrder.items[0]?.name} · ${formatCurrency(
+              createdOrder.totalAmount
+            )} sumado al arqueo del día.`
+          );
+        }}
+      />
+
+      {/* Dock inferior solo cuando es pestaña principal del Distribuidor */}
+      {isDistributor && (
+        <FloatingBottomDock activeTab="MANIFEST" navigation={navigation} />
+      )}
     </SafeAreaView>
   );
 };

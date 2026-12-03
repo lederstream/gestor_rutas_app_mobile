@@ -1,0 +1,19 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /evidences/{userId}/{fileName} {
+      // Solo usuarios autenticados pueden visualizar evidencias
+      allow read: if request.auth != null;
+
+      // Solo el propio usuario autenticado puede subir imágenes válidas menores a 5 MB en su carpeta
+      allow create, update: if request.auth != null
+        && request.auth.uid == userId
+        && request.resource != null
+        && request.resource.size < 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+
+      // Solo el propietario de la carpeta puede eliminar su archivo
+      allow delete: if request.auth != null && request.auth.uid == userId;
+    }
+  }
+}

@@ -92,11 +92,44 @@ export const OrderCard: React.FC<OrderCardProps> = ({
       style={styles.card}
       onPress={onPress}
     >
-      {/* 1. Cabecera: Código, Prioridad y Estado */}
+      {/* 1. Cabecera: Código, Prioridad, Sincronización y Estado */}
       <View style={styles.headerRow}>
         <View style={styles.codeRow}>
           <Text style={styles.orderCode}>{order.orderCode}</Text>
           <PriorityBadge priority={order.priority} size="sm" />
+          <View
+            style={[
+              styles.syncMiniPill,
+              order.synced
+                ? styles.syncMiniPillSynced
+                : order.syncStatus === 'ERROR'
+                ? styles.syncMiniPillError
+                : styles.syncMiniPillPending,
+            ]}
+          >
+            <Ionicons
+              name={
+                order.synced
+                  ? 'cloud-done-outline'
+                  : order.syncStatus === 'ERROR'
+                  ? 'alert-circle-outline'
+                  : 'cloud-upload-outline'
+              }
+              size={11}
+              color={
+                order.synced
+                  ? '#059669'
+                  : order.syncStatus === 'ERROR'
+                  ? '#DC2626'
+                  : '#D97706'
+              }
+            />
+          </View>
+          {(order.evidenceUri || order.evidenceUrl) && (
+            <View style={styles.evidenceMiniPill}>
+              <Ionicons name="camera-outline" size={11} color="#2563EB" />
+            </View>
+          )}
         </View>
         <StatusBadge status={order.status} size="sm" />
       </View>
@@ -223,7 +256,32 @@ const styles = StyleSheet.create({
   codeRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 6,
+    flexWrap: 'wrap',
+  },
+  syncMiniPill: {
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  syncMiniPillSynced: {
+    backgroundColor: '#ECFDF5',
+  },
+  syncMiniPillPending: {
+    backgroundColor: '#FEF3C7',
+  },
+  syncMiniPillError: {
+    backgroundColor: '#FEF2F2',
+  },
+  evidenceMiniPill: {
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    backgroundColor: '#EFF6FF',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   orderCode: {
     fontSize: 14,

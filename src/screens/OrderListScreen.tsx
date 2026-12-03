@@ -14,6 +14,7 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
+import { useFocusEffect } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
 import { RootStackParamList } from '../navigation/RootNavigator';
 import { useAuth } from '../context/AuthContext';
@@ -26,6 +27,10 @@ import { Header } from '../components/common/Header';
 import { CustomInput } from '../components/common/CustomInput';
 import { OrderCard } from '../components/orders/OrderCard';
 import { FloatingBottomDock } from '../components/common/FloatingBottomDock';
+import { SyncStatusBar } from '../presentation/components/SyncStatusBar';
+import { TourAnchor } from '../presentation/components/TourAnchor';
+import { useOnboardingTour } from '../presentation/context/OnboardingTourContext';
+import { ADMIN_TOUR_STEPS } from '../presentation/constants/tourSteps';
 
 const STATUS_OPTIONS = [
   { id: 'ALL', label: 'Todos los Pedidos', shortLabel: 'Todos', icon: 'layers-outline' },
@@ -49,6 +54,15 @@ export const OrderListScreen: React.FC<Props> = ({ navigation }) => {
   const { user } = useAuth();
   const isAdmin = user?.role === 'ADMIN';
   const isDistributor = user?.role === 'DISTRIBUTOR';
+  const { startTourIfFirstTime, replayNonce } = useOnboardingTour();
+
+  useFocusEffect(
+    useCallback(() => {
+      if (isAdmin) {
+        startTourIfFirstTime('admin_orders', ADMIN_TOUR_STEPS);
+      }
+    }, [isAdmin, replayNonce, startTourIfFirstTime])
+  );
 
   const {
     orders,
@@ -56,25 +70,35 @@ export const OrderListScreen: React.FC<Props> = ({ navigation }) => {
     setFilter,
     resetFilters,
     updateOrderStatus,
+    isOnline,
+    isSyncing,
+    pendingSyncCount,
+    lastSyncAt,
+    lastSyncError,
+    isCloudConfigured,
+    syncNow,
   } = useOrders();
 
   const [adminCategory, setAdminCategory] = useState<string>('ALL');
+  const [onlyMyOrders, setOnlyMyOrders] = useState<boolean>(false);
   const [search, setSearch] = useState(filter.searchQuery);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isStatusModalVisible, setIsStatusModalVisible] = useState(false);
   const [isCategoryModalVisible, setIsCategoryModalVisible] = useState(false);
 
-  // Base de órdenes según el rol y rubro especializado del distribuidor
+  // Base de órdenes según el rol, rubro especializado y filtro por usuario autenticado
   const baseOrdersForUser = useMemo(() => {
-    if (isDistributor) {
+    let list = orders;
+    if (onlyMyOrders && user?.id) {
+      list = list.filter((o) => o.userId === user.id);
+    } else if (isDistributor) {
       const specialty = user?.specialtyCategory || 'WATER';
-      return orders.filter((o) => o.category === specialty);
+      list = list.filter((o) => o.category === specialty || o.userId === user?.id);
+    } else if (isAdmin && adminCategory !== 'ALL') {
+      list = list.filter((o) => o.category === adminCategory);
     }
-    if (isAdmin && adminCategory !== 'ALL') {
-      return orders.filter((o) => o.category === adminCategory);
-    }
-    return orders;
-  }, [orders, isDistributor, user, isAdmin, adminCategory]);
+    return list;
+  }, [orders, isDistributor, user, isAdmin, adminCategory, onlyMyOrders]);
 
   // Órdenes filtradas para mostrar
   const displayedOrders = useMemo(() => {
@@ -117,14 +141,16 @@ export const OrderListScreen: React.FC<Props> = ({ navigation }) => {
       .reduce((sum, o) => sum + o.totalAmount, 0);
   }, [baseOrdersForUser]);
 
-  const handleRefresh = useCallback(() => {
+  const handleRefresh = useCallback(async () => {
     setIsRefreshing(true);
     hapticImpact('light');
-    setTimeout(() => {
-      setIsRefreshing(false);
+    try {
+      await syncNow(true);
       hapticNotification('success');
-    }, 700);
-  }, []);
+    } finally {
+      setIsRefreshing(false);
+    }
+  }, [syncNow]);
 
   const handleSearchChange = (text: string) => {
     setSearch(text);
@@ -212,15 +238,15 @@ export const OrderListScreen: React.FC<Props> = ({ navigation }) => {
 
       {/* Cabecera con botón de acción contextual (Crear pedido para Admin / Mapa para Distribuidor) */}
       <Header
-        title={isDistributor ? 'Mis Entregas' : 'Hoja de Ruta'}
+        title={isDistributor ? 'Mis Paradas' : 'Pedidos'}
         subtitle={
           isDistributor
-            ? user?.specialtyLabel || 'Distribuidor de Agua Purificada'
-            : `${displayedOrders.length} despachos listados`
+            ? user?.specialtyLabel || 'Reparto del día'
+            : `${displayedOrders.length} ${displayedOrders.length === 1 ? 'pedido' : 'pedidos'}`
         }
-        showBackButton={true}
-        onBackPress={() => navigation.goBack()}
-        rightActionIcon={isAdmin ? "add-circle" : "map-outline"}
+        showBackButton={false}
+        rightActionIcon={isAdmin ? 'add-circle' : 'map-outline'}
+        rightActionTourId={isAdmin ? 'admin-add-btn' : undefined}
         onRightActionPress={() => {
           hapticSelection();
           if (isAdmin) {
@@ -231,51 +257,94 @@ export const OrderListScreen: React.FC<Props> = ({ navigation }) => {
         }}
       />
 
-      {/* Barra de KPIs compacta y de un vistazo */}
-      <View style={styles.kpiBar}>
-        <View style={styles.kpiCol}>
-          <Text style={styles.kpiLabel}>Pendientes</Text>
-          <Text style={[styles.kpiValue, { color: COLORS.statusPending }]}>
-            {counts.pending}
-          </Text>
+      {/* Barra de KPIs interactivos (tocar filtra al instante) */}
+      <TourAnchor id="admin-kpis">
+        <View style={styles.kpiBar}>
+          <TouchableOpacity
+            style={[
+              styles.kpiCol,
+              filter.status === 'PENDING' && { backgroundColor: '#FFFBEB', borderRadius: 8 },
+            ]}
+            onPress={() =>
+              handleStatusFilterChange(filter.status === 'PENDING' ? 'ALL' : 'PENDING')
+            }
+            activeOpacity={0.75}
+          >
+            <Text style={styles.kpiLabel}>Pendientes</Text>
+            <Text style={[styles.kpiValue, { color: COLORS.statusPending }]}>
+              {counts.pending}
+            </Text>
+          </TouchableOpacity>
+          <View style={styles.kpiDivider} />
+          <TouchableOpacity
+            style={[
+              styles.kpiCol,
+              filter.status === 'IN_TRANSIT' && { backgroundColor: '#EFF6FF', borderRadius: 8 },
+            ]}
+            onPress={() =>
+              handleStatusFilterChange(filter.status === 'IN_TRANSIT' ? 'ALL' : 'IN_TRANSIT')
+            }
+            activeOpacity={0.75}
+          >
+            <Text style={styles.kpiLabel}>En Ruta</Text>
+            <Text style={[styles.kpiValue, { color: COLORS.statusInTransit }]}>
+              {counts.inTransit}
+            </Text>
+          </TouchableOpacity>
+          <View style={styles.kpiDivider} />
+          <TouchableOpacity
+            style={[
+              styles.kpiCol,
+              filter.status === 'DELIVERED' && { backgroundColor: '#ECFDF5', borderRadius: 8 },
+            ]}
+            onPress={() =>
+              handleStatusFilterChange(filter.status === 'DELIVERED' ? 'ALL' : 'DELIVERED')
+            }
+            activeOpacity={0.75}
+          >
+            <Text style={styles.kpiLabel}>Entregados</Text>
+            <Text style={[styles.kpiValue, { color: COLORS.statusDelivered }]}>
+              {counts.delivered}
+            </Text>
+          </TouchableOpacity>
+          <View style={styles.kpiDivider} />
+          <View style={styles.kpiCol}>
+            <Text style={styles.kpiLabel}>Por Cobrar</Text>
+            <Text style={[styles.kpiValue, { color: COLORS.textPrimary }]}>
+              {formatCurrency(pendingCollection)}
+            </Text>
+          </View>
         </View>
-        <View style={styles.kpiDivider} />
-        <View style={styles.kpiCol}>
-          <Text style={styles.kpiLabel}>En Ruta</Text>
-          <Text style={[styles.kpiValue, { color: COLORS.statusInTransit }]}>
-            {counts.inTransit}
-          </Text>
-        </View>
-        <View style={styles.kpiDivider} />
-        <View style={styles.kpiCol}>
-          <Text style={styles.kpiLabel}>Entregados</Text>
-          <Text style={[styles.kpiValue, { color: COLORS.statusDelivered }]}>
-            {counts.delivered}
-          </Text>
-        </View>
-        <View style={styles.kpiDivider} />
-        <View style={styles.kpiCol}>
-          <Text style={styles.kpiLabel}>Por Cobrar</Text>
-          <Text style={[styles.kpiValue, { color: COLORS.textPrimary }]}>
-            {formatCurrency(pendingCollection)}
-          </Text>
-        </View>
-      </View>
+      </TourAnchor>
 
-      {/* Buscador Rápido y Ergonómico */}
-      <View style={styles.searchSection}>
-        <CustomInput
-          value={search}
-          onChangeText={handleSearchChange}
-          placeholder="Buscar pedido por cliente..."
-          icon="search-outline"
-          onClear={handleClearSearch}
-          containerStyle={{ marginBottom: 0 }}
-        />
-      </View>
+      {/* Indicador de red/cola: visible solo si hay pendientes, error o modo sin conexión */}
+      <SyncStatusBar
+        isOnline={isOnline}
+        isSyncing={isSyncing}
+        pendingCount={pendingSyncCount}
+        lastSyncAt={lastSyncAt}
+        lastSyncError={lastSyncError}
+        isCloudConfigured={isCloudConfigured}
+        onSyncPress={() => syncNow(true)}
+        compact
+        hideWhenSynced
+      />
 
-      {/* Barra de Filtros Compacta tipo Combobox (Elimina carruseles horizontales) */}
-      <View style={styles.comboboxBar}>
+      {/* Buscador y filtros */}
+      <TourAnchor id="admin-filters">
+        <View style={styles.searchSection}>
+          <CustomInput
+            value={search}
+            onChangeText={handleSearchChange}
+            placeholder="Buscar cliente o código..."
+            icon="search-outline"
+            onClear={handleClearSearch}
+            containerStyle={{ marginBottom: 0 }}
+          />
+        </View>
+
+        {/* Barra de Filtros Compacta */}
+        <View style={styles.comboboxBar}>
         {/* Píldora 1: Combobox de Estado */}
         <TouchableOpacity
           style={[
@@ -344,21 +413,51 @@ export const OrderListScreen: React.FC<Props> = ({ navigation }) => {
           </TouchableOpacity>
         )}
 
+        {/* Píldora 3: Filtro por Usuario Autenticado */}
+        <TouchableOpacity
+          style={[
+            styles.comboboxPill,
+            onlyMyOrders && styles.comboboxPillActive,
+          ]}
+          onPress={() => {
+            hapticSelection();
+            setOnlyMyOrders((prev) => !prev);
+          }}
+          activeOpacity={0.8}
+        >
+          <Ionicons
+            name={onlyMyOrders ? 'person' : 'person-outline'}
+            size={13}
+            color={onlyMyOrders ? COLORS.primary : '#64748B'}
+          />
+          <Text
+            style={[
+              styles.comboboxPillText,
+              onlyMyOrders && styles.comboboxPillTextActive,
+            ]}
+            numberOfLines={1}
+          >
+            Mis pedidos
+          </Text>
+        </TouchableOpacity>
+
         {/* Botón rápido para limpiar filtros si hay alguno activo */}
-        {(filter.status !== 'ALL' || (isAdmin && adminCategory !== 'ALL')) && (
+        {(filter.status !== 'ALL' || (isAdmin && adminCategory !== 'ALL') || onlyMyOrders) && (
           <TouchableOpacity
             style={styles.comboboxClearBtn}
             onPress={() => {
               hapticImpact('light');
               resetFilters();
               setAdminCategory('ALL');
+              setOnlyMyOrders(false);
             }}
             activeOpacity={0.7}
           >
             <Ionicons name="close-circle" size={17} color="#64748B" />
           </TouchableOpacity>
         )}
-      </View>
+        </View>
+      </TourAnchor>
 
       {/* Lista Principal de Pedidos */}
       <FlatList
@@ -391,8 +490,12 @@ export const OrderListScreen: React.FC<Props> = ({ navigation }) => {
         removeClippedSubviews={true}
       />
 
-      {/* Floating Dock - Burbujas Flotantes de Navegación */}
-      <FloatingBottomDock activeTab="ORDERS" navigation={navigation} />
+      {/* Floating Dock */}
+      <FloatingBottomDock
+        activeTab="ORDERS"
+        navigation={navigation}
+        tourId={isAdmin ? 'admin-dock' : undefined}
+      />
 
       {/* MODAL SELECTOR DE ESTADO (COMBOBOX DESPLEGABLE) */}
       <Modal
@@ -773,5 +876,35 @@ const styles = StyleSheet.create({
   },
   comboboxCountBadgeTextActive: {
     color: COLORS.primary,
+  },
+  restCatalogPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#EFF6FF',
+    marginHorizontal: 16,
+    marginTop: 10,
+    marginBottom: 4,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#BFDBFE',
+    gap: 8,
+  },
+  restCatalogPillText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: '#1E40AF',
+  },
+  restCatalogMethodBadge: {
+    backgroundColor: '#2563EB',
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 4,
+  },
+  restCatalogMethodBadgeText: {
+    fontSize: 9,
+    fontWeight: '800',
+    color: '#FFFFFF',
   },
 });

@@ -163,34 +163,57 @@ export const ProductListScreen: React.FC<Props> = ({ navigation }) => {
   };
 
   return (
-    <SafeAreaView style={styles.safeArea}>
+    <SafeAreaView style={styles.safeArea} edges={['top']}>
       <StatusBar barStyle="dark-content" backgroundColor={COLORS.surface} />
 
       <Header
-        title="Mis Productos"
-        showBackButton={true}
-        onBackPress={() => navigation.goBack()}
-        rightActionIcon={isAdmin ? "add-circle" : undefined}
+        title="Catálogo"
+        subtitle={`${filteredProducts.length} ${filteredProducts.length === 1 ? 'producto' : 'productos'}`}
+        showBackButton={false}
+        rightActionIcon={isAdmin ? 'add-circle' : undefined}
         onRightActionPress={isAdmin ? () => navigation.navigate('ProductFormScreen') : undefined}
       />
 
-      {/* Barra de Búsqueda */}
+      {/* Barra de Búsqueda + Filtros + Acceso compacto a Catálogo Online */}
       <View style={styles.topBar}>
-        <View style={styles.searchBar}>
-          <Ionicons name="search" size={18} color={COLORS.textMuted} />
-          <TextInput
-            style={styles.searchInput}
-            placeholder="Buscar por nombre, código o descripción..."
-            placeholderTextColor={COLORS.textMuted}
-            value={searchQuery}
-            onChangeText={setSearchQuery}
-            clearButtonMode="while-editing"
-          />
-          {searchQuery.length > 0 && (
-            <TouchableOpacity onPress={() => setSearchQuery('')}>
-              <Ionicons name="close-circle" size={18} color={COLORS.textMuted} />
-            </TouchableOpacity>
-          )}
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <View style={[styles.searchBar, { flex: 1 }]}>
+            <Ionicons name="search" size={18} color={COLORS.textMuted} />
+            <TextInput
+              style={styles.searchInput}
+              placeholder="Buscar producto..."
+              placeholderTextColor={COLORS.textMuted}
+              value={searchQuery}
+              onChangeText={setSearchQuery}
+              clearButtonMode="while-editing"
+            />
+            {searchQuery.length > 0 && (
+              <TouchableOpacity onPress={() => setSearchQuery('')}>
+                <Ionicons name="close-circle" size={18} color={COLORS.textMuted} />
+              </TouchableOpacity>
+            )}
+          </View>
+
+          <TouchableOpacity
+            style={{
+              height: 44,
+              paddingHorizontal: 11,
+              borderRadius: 12,
+              backgroundColor: '#EFF6FF',
+              borderWidth: 1,
+              borderColor: '#BFDBFE',
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 5,
+            }}
+            onPress={() => navigation.navigate('CatalogRestScreen')}
+            activeOpacity={0.8}
+          >
+            <Ionicons name="sparkles-outline" size={15} color="#2563EB" />
+            <Text style={{ fontSize: 12, fontWeight: '700', color: '#2563EB' }}>
+              Online
+            </Text>
+          </TouchableOpacity>
         </View>
 
         {/* Filtros horizontales por categoría */}
@@ -219,13 +242,6 @@ export const ProductListScreen: React.FC<Props> = ({ navigation }) => {
               );
             }}
           />
-        </View>
-
-        <View style={styles.counterRow}>
-          <Text style={styles.counterText}>
-            {filteredProducts.length}{' '}
-            {filteredProducts.length === 1 ? 'producto en catálogo' : 'productos en catálogo'}
-          </Text>
         </View>
       </View>
 
@@ -499,5 +515,50 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: '700',
     color: COLORS.textInverse,
+  },
+  restBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#EFF6FF',
+    marginHorizontal: 16,
+    marginTop: 10,
+    marginBottom: 6,
+    padding: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#BFDBFE',
+    gap: 10,
+  },
+  restBannerIcon: {
+    width: 38,
+    height: 38,
+    borderRadius: 10,
+    backgroundColor: '#DBEAFE',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  restBannerTextCol: {
+    flex: 1,
+  },
+  restBannerTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#1E40AF',
+  },
+  restBannerBadge: {
+    backgroundColor: '#2563EB',
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: 4,
+  },
+  restBannerBadgeText: {
+    fontSize: 9,
+    fontWeight: '800',
+    color: '#FFFFFF',
+  },
+  restBannerSubtitle: {
+    fontSize: 11,
+    color: '#3B82F6',
+    marginTop: 2,
   },
 });

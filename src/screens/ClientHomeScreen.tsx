@@ -1,4 +1,5 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import { useFocusEffect } from '@react-navigation/native';
 import {
   View,
   Text,
@@ -12,7 +13,9 @@ import {
   Dimensions,
   Platform,
   TextInput,
+  AppState,
 } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../context/AuthContext';
@@ -25,11 +28,21 @@ import { COLORS, SPACING, RADIUS, TOUCH_TARGET } from '../utils/constants';
 import { formatCurrency, formatDateTime } from '../utils/formatters';
 import { hapticImpact, hapticNotification, hapticSelection } from '../utils/haptics';
 import { LocationPickerModal } from '../components/common/LocationPickerModal';
+import { FloatingBottomDock } from '../components/common/FloatingBottomDock';
+import { SyncStatusBar } from '../presentation/components/SyncStatusBar';
+import { ClientCartModal } from '../presentation/components/ClientCartModal';
+import { TourAnchor } from '../presentation/components/TourAnchor';
+import { useOnboardingTour } from '../presentation/context/OnboardingTourContext';
+import { CLIENT_TOUR_STEPS } from '../presentation/constants/tourSteps';
+import { buildTelUrl, buildWhatsAppUrl } from '../utils/security';
+import { analyticsService } from '../infrastructure/services/analyticsService';
+import { planCartDispatch } from '../domain/services/dispatchEngine';
 
 const { width } = Dimensions.get('window');
 const CARD_WIDTH = (width - 44) / 2;
 
-type ClientTab = 'CATALOG' | 'ORDER' | 'HISTORY';
+type ClientTab = 'CATALOG' | 'ORDERS' | 'ORDER' | 'HISTORY';
+type OrdersFilter = 'ALL' | 'ACTIVE' | 'HISTORY';
 
 interface Props {
   navigation: any;
@@ -37,30 +50,122 @@ interface Props {
 }
 
 export const ClientHomeScreen: React.FC<Props> = ({ navigation, route }) => {
-  const { user, updateProfile } = useAuth();
-  const { orders, addOrder } = useOrders();
+  const { user, accounts, updateProfile } = useAuth();
+  const {
+    orders,
+    addOrder,
+    updateOrder,
+    updateOrderStatus,
+    isOnline,
+    isSyncing,
+    pendingSyncCount,
+    lastSyncAt,
+    lastSyncError,
+    isCloudConfigured,
+    syncNow,
+  } = useOrders();
   const { products } = useProducts();
   const { updateCustomer, getCustomerById } = useCustomers();
+  const { startTourIfFirstTime, replayNonce } = useOnboardingTour();
+  const catalogScrollRef = useRef<ScrollView>(null);
 
-  // Pestaña activa del portal del cliente
+  // Pestaña activa del portal del cliente (Catálogo o Mis Pedidos)
   const [currentTab, setCurrentTab] = useState<ClientTab>('CATALOG');
+  // Sub-filtro para Mis Pedidos ('ALL' | 'ACTIVE' | 'HISTORY')
+  const [ordersFilter, setOrdersFilter] = useState<OrdersFilter>('ALL');
+
+  useFocusEffect(
+    useCallback(() => {
+      if (currentTab === 'CATALOG') {
+        startTourIfFirstTime('client_home', CLIENT_TOUR_STEPS, () => {
+          catalogScrollRef.current?.scrollTo({ y: 0, animated: false });
+        });
+      }
+    }, [currentTab, replayNonce, startTourIfFirstTime])
+  );
 
   useEffect(() => {
     if (route?.params?.tab) {
-      setCurrentTab(route.params.tab);
+      if (route.params.tab === 'ORDER' || route.params.tab === 'ORDERS') {
+        setCurrentTab('ORDERS');
+        setOrdersFilter('ALL');
+      } else if (route.params.tab === 'HISTORY') {
+        setCurrentTab('ORDERS');
+        setOrdersFilter('HISTORY');
+      } else {
+        setCurrentTab('CATALOG');
+      }
     }
   }, [route?.params?.tab]);
 
-  // Filtro de categoría en catálogo
+  // Filtro de categoría y buscador en catálogo
   const [selectedCategory, setSelectedCategory] = useState<string>('ALL');
-  const [isCategoryModalOpen, setIsCategoryModalOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState<string>('');
 
-  // Carrito de compras Multi-Producto: { [productId]: cantidad }
+  // Carrito de compras Multi-Producto: { [productId]: cantidad } (persistido en AsyncStorage)
   const [cart, setCart] = useState<Record<string, number>>({});
+  const cartHydratedRef = useRef(false);
   const [isCartModalVisible, setIsCartModalVisible] = useState(false);
   const [cartPaymentMethod, setCartPaymentMethod] = useState<PaymentMethod>('CASH');
   const [cartCashGiven, setCartCashGiven] = useState<string>('');
+  const [cartEvidenceUri, setCartEvidenceUri] = useState<string | undefined>(undefined);
   const [orderNotes, setOrderNotes] = useState('');
+
+  // Cargar carrito guardado del cliente para evitar pérdida al cerrar la app
+  useEffect(() => {
+    if (!user?.id) return;
+    let active = true;
+    const key = `@gestor_rutas_cart_${user.id}`;
+    AsyncStorage.getItem(key)
+      .then((raw) => {
+        if (!active) return;
+        if (raw) {
+          try {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object') {
+              setCart(parsed);
+            }
+          } catch {
+            // ignorar caché corrupta
+          }
+        }
+        cartHydratedRef.current = true;
+      })
+      .catch(() => {
+        cartHydratedRef.current = true;
+      });
+    return () => {
+      active = false;
+    };
+  }, [user?.id]);
+
+  // Guardar carrito automáticamente cuando cambie
+  useEffect(() => {
+    if (!user?.id || !cartHydratedRef.current) return;
+    const key = `@gestor_rutas_cart_${user.id}`;
+    AsyncStorage.setItem(key, JSON.stringify(cart)).catch(() => {});
+  }, [cart, user?.id]);
+
+  // Telemetría real de sesión (inicio, duración y pantalla de salida)
+  useEffect(() => {
+    analyticsService.startNewSession(user?.id, 'Catálogo', user?.district);
+    let prevState = AppState.currentState;
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (prevState === 'active' && (nextState === 'background' || nextState === 'inactive')) {
+        void analyticsService.endCurrentSession(user?.id, user?.district);
+      } else if (
+        (prevState === 'background' || prevState === 'inactive') &&
+        nextState === 'active'
+      ) {
+        analyticsService.startNewSession(user?.id, currentTab === 'CATALOG' ? 'Catálogo' : 'Mis Pedidos', user?.district);
+      }
+      prevState = nextState;
+    });
+    return () => {
+      sub.remove();
+      void analyticsService.endCurrentSession(user?.id, user?.district);
+    };
+  }, [user?.id, user?.district]);
 
   // Identificador del pedido activo enfocado en el rastreador
   const [selectedActiveOrderId, setSelectedActiveOrderId] = useState<string | null>(null);
@@ -70,18 +175,77 @@ export const ClientHomeScreen: React.FC<Props> = ({ navigation, route }) => {
 
   // Categorías del catálogo
   const categories = [
-    { key: 'ALL', label: '✨ Todos' },
-    { key: 'WATER', label: '💧 Agua' },
-    { key: 'GAS', label: '🔥 Gas GLP' },
-    { key: 'BAKERY', label: '🥖 Panadería' },
-    { key: 'CLEANING', label: '🧴 Limpieza' },
+    { key: 'ALL', label: 'Todos' },
+    { key: 'WATER', label: 'Agua' },
+    { key: 'GAS', label: 'Gas GLP' },
+    { key: 'BAKERY', label: 'Panadería' },
+    { key: 'CLEANING', label: 'Limpieza' },
   ];
 
-  // Productos filtrados según categoría
+  // Productos filtrados según categoría y texto buscado
   const filteredProducts = useMemo(() => {
-    if (selectedCategory === 'ALL') return products;
-    return products.filter((p) => p.category === selectedCategory);
-  }, [products, selectedCategory]);
+    const q = searchQuery.trim().toLowerCase();
+    return products.filter((p) => {
+      if (selectedCategory !== 'ALL' && p.category !== selectedCategory) return false;
+      if (q && !p.name.toLowerCase().includes(q) && !(p.unit || '').toLowerCase().includes(q)) {
+        return false;
+      }
+      return true;
+    });
+  }, [products, selectedCategory, searchQuery]);
+
+  // Registrar selección de rubro del cliente para analítica de interés
+  useEffect(() => {
+    if (selectedCategory === 'ALL') return;
+    void analyticsService.trackEvent({
+      userId: user?.id,
+      eventType: 'category_tap',
+      screen: 'Catálogo',
+      category: selectedCategory,
+      district: user?.district,
+    });
+  }, [selectedCategory, user?.id, user?.district]);
+
+  // Registrar búsquedas del cliente (incluyendo búsquedas sin resultados para detectar demanda insatisfecha)
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (q.length < 2) return;
+    const timer = setTimeout(() => {
+      void analyticsService.trackEvent({
+        userId: user?.id,
+        eventType: 'product_search',
+        screen: 'Catálogo',
+        searchQuery: q,
+        zeroResults: filteredProducts.length === 0,
+        district: user?.district,
+      });
+    }, 850);
+    return () => clearTimeout(timer);
+  }, [searchQuery, filteredProducts.length, user?.id, user?.district]);
+
+  // Productos sugeridos para compra rápida en la primera visita
+  const featuredProducts = useMemo(() => {
+    const water = products.find((p) => p.category === 'WATER');
+    const gas = products.find((p) => p.category === 'GAS');
+    return [water, gas].filter((p): p is Product => Boolean(p));
+  }, [products]);
+
+  // Sugerencias de complemento dentro del carrito (productos de rubros complementarios aún no agregados)
+  const suggestedComplements = useMemo(() => {
+    const inCartIds = new Set(Object.keys(cart).filter((id) => cart[id] > 0));
+    const inCartCategories = new Set(
+      products.filter((p) => inCartIds.has(p.id)).map((p) => p.category)
+    );
+    const preferredOrder = products.filter(
+      (p) => !inCartIds.has(p.id) && !inCartCategories.has(p.category)
+    );
+    const fallback = products.filter((p) => !inCartIds.has(p.id));
+    return (preferredOrder.length > 0 ? preferredOrder : fallback).slice(0, 2);
+  }, [cart, products]);
+
+  // Indicador de horario de atención (07:00 - 21:00)
+  const currentHour = new Date().getHours();
+  const isStoreOpenNow = currentHour >= 7 && currentHour < 21;
 
   // Métricas del carrito en tiempo real
   const totalCartItems = useMemo(() => {
@@ -107,16 +271,19 @@ export const ClientHomeScreen: React.FC<Props> = ({ navigation, route }) => {
           subtotal: prod ? prod.price * qty : 0,
         };
       })
-      .filter((item) => Boolean(item.product));
+      .filter(
+        (item): item is { product: Product; quantity: number; subtotal: number } =>
+          Boolean(item.product)
+      );
   }, [cart, products]);
 
-  // Todos los pedidos activos en curso para este cliente (Multi-Despacho Simultáneo)
+  // Pedidos activos del cliente (aislamiento estricto por UID / customerId)
   const activeOrders = useMemo(() => {
     if (!user) return [];
     return orders.filter(
       (o) =>
-        (o.customerId === user.customerId ||
-          o.customerName.toLowerCase() === user.name.toLowerCase()) &&
+        (o.userId === user.id ||
+          (user.customerId && o.customerId === user.customerId)) &&
         (o.status === 'PENDING' || o.status === 'IN_TRANSIT')
     );
   }, [orders, user]);
@@ -131,70 +298,127 @@ export const ClientHomeScreen: React.FC<Props> = ({ navigation, route }) => {
     return activeOrders[0];
   }, [activeOrders, selectedActiveOrderId]);
 
-  // Rubro especializado actual del carrito (Garantiza transporte mono-rubro por vehículo)
-  const cartCategory = useMemo(() => {
-    return cartItemsList.length > 0 ? cartItemsList[0].product?.category : null;
+  // Conteo de artículos en carrito por categoría
+  const cartItemsCountByCategory = useMemo(() => {
+    const counts: Record<string, number> = {};
+    cartItemsList.forEach((item) => {
+      const cat = item.product?.category || 'GENERAL';
+      counts[cat] = (counts[cat] || 0) + item.quantity;
+    });
+    return counts;
   }, [cartItemsList]);
 
-  // Historial de compras anteriores
+  // Planificación inteligente de despacho usando flota real sincronizada, reglas de seguridad y capacidad en kg
+  const cartGroupedByCategory = useMemo(() => {
+    return planCartDispatch({
+      cartItems: cartItemsList,
+      drivers: accounts,
+      allOrders: orders,
+      catalog: products,
+      targetDistrict: user?.district,
+    });
+  }, [cartItemsList, accounts, orders, products, user?.district]);
+
+  // Historial de compras anteriores del usuario autenticado (aislamiento estricto)
   const pastOrders = useMemo(() => {
     if (!user) return [];
     return orders.filter(
       (o) =>
-        (o.customerId === user.customerId ||
-          o.customerName.toLowerCase() === user.name.toLowerCase()) &&
+        (o.userId === user.id ||
+          (user.customerId && o.customerId === user.customerId)) &&
         (o.status === 'DELIVERED' || o.status === 'CANCELLED')
     );
   }, [orders, user]);
 
-  // Gestión de cantidades en el carrito con validación de vehículo especializado
+  // Vuelto estimado en vivo para pago en efectivo dentro del carrito
+  const estimatedCartChange = useMemo(() => {
+    if (cartPaymentMethod !== 'CASH') return 0;
+    if (!cartCashGiven || cartCashGiven === 'EXACT') return 0;
+    const paid = parseFloat(cartCashGiven);
+    if (isNaN(paid) || paid <= totalCartAmount) return 0;
+    return paid - totalCartAmount;
+  }, [cartPaymentMethod, cartCashGiven, totalCartAmount]);
+
+  // Denominaciones rápidas relevantes según el total del carrito
+  const quickCashDenominations = useMemo(() => {
+    const candidates = [20, 50, 100, 200];
+    const filtered = candidates.filter((d) => d > totalCartAmount);
+    return filtered.slice(0, 2);
+  }, [totalCartAmount]);
+
+  // Teléfono real del repartidor asignado al pedido activo (desde directorio sincronizado)
+  const assignedDriverPhone = useMemo(() => {
+    if (!activeOrder) return '';
+    const driverLabel = (activeOrder.driverAssigned || '').toLowerCase();
+    const byName = accounts.find(
+      (acc) => acc.role === 'DISTRIBUTOR' && driverLabel.includes(acc.name.toLowerCase())
+    );
+    if (byName?.phone) return byName.phone;
+    const byCategory = accounts.find(
+      (acc) => acc.role === 'DISTRIBUTOR' && acc.specialtyCategory === activeOrder.category
+    );
+    if (byCategory?.phone) return byCategory.phone;
+    return accounts.find((acc) => acc.role === 'DISTRIBUTOR')?.phone || '';
+  }, [activeOrder, accounts]);
+
+  // Agregar al carrito (SIN BORRADO: se guarda en su respectivo camión especializado)
   const handleAddToCart = (productId: string) => {
     const targetProduct = products.find((p) => p.id === productId);
     if (!targetProduct) return;
-
-    if (cartCategory && cartCategory !== targetProduct.category) {
-      hapticNotification('warning');
-      const getCategoryShortName = (c: string) => {
-        switch (c) {
-          case 'WATER':
-            return 'Agua';
-          case 'GAS':
-            return 'Gas GLP';
-          case 'BAKERY':
-            return 'Panadería';
-          case 'CLEANING':
-            return 'Limpieza';
-          default:
-            return 'otro rubro';
-        }
-      };
-
-      const currentName = getCategoryShortName(cartCategory);
-      const newName = getCategoryShortName(targetProduct.category);
-
-      Alert.alert(
-        'Reparto en camión separado 🚚',
-        `Ya tienes productos de ${currentName} en tu carrito. Los productos de ${newName} se entregan en otro vehículo especializado.\n\n¿Deseas cambiar tu carrito a este producto?`,
-        [
-          { text: 'Mantener actual', style: 'cancel' },
-          {
-            text: 'Sí, cambiar',
-            style: 'destructive',
-            onPress: () => {
-              hapticImpact('medium');
-              setCart({ [productId]: 1 });
-            },
-          },
-        ]
-      );
-      return;
-    }
 
     hapticImpact('light');
     setCart((prev) => ({
       ...prev,
       [productId]: (prev[productId] || 0) + 1,
     }));
+
+    void analyticsService.trackEvent({
+      userId: user?.id,
+      eventType: 'add_to_cart',
+      screen: 'Catálogo',
+      category: targetProduct.category,
+      productName: targetProduct.name,
+      amount: targetProduct.price,
+      district: user?.district,
+    });
+  };
+
+  const handleOpenCartModal = () => {
+    hapticImpact('medium');
+    setIsCartModalVisible(true);
+    analyticsService.setCurrentScreen('Resumen de Carrito', user?.id);
+    void analyticsService.trackEvent({
+      userId: user?.id,
+      eventType: 'checkout_opened',
+      screen: 'Resumen de Carrito',
+      amount: totalCartAmount,
+      paymentMethod: cartPaymentMethod,
+      district: user?.district,
+    });
+  };
+
+  const handleCloseCartModalWithoutOrder = () => {
+    setIsCartModalVisible(false);
+    if (totalCartItems > 0) {
+      const reason =
+        cartPaymentMethod === 'YAPE_PLIN' && !cartEvidenceUri
+          ? 'Fricción al subir comprobante Yape/Plin'
+          : user?.hasConfirmedPin === false
+          ? 'Dirección sin PIN confirmado en mapa'
+          : 'Cierre rápido sin completar datos';
+      void analyticsService.trackEvent({
+        userId: user?.id,
+        eventType: 'checkout_abandoned',
+        screen: 'Resumen de Carrito',
+        category: cartItemsList[0]?.product.category,
+        productName: cartItemsList[0]?.product.name,
+        amount: totalCartAmount,
+        paymentMethod: cartPaymentMethod,
+        reason,
+        durationSec: analyticsService.getSessionDurationSec(),
+        district: user?.district,
+      });
+    }
   };
 
   const handleUpdateCartQuantity = (productId: string, delta: number) => {
@@ -211,92 +435,96 @@ export const ClientHomeScreen: React.FC<Props> = ({ navigation, route }) => {
     });
   };
 
-  // Enviar pedido consolidado multi-producto
+  // Enviar pedido consolidado multi-producto (sin bloqueos bruscos si ya tiene dirección)
   const handleConfirmCartOrder = () => {
     if (cartItemsList.length === 0 || !user) return;
 
-    // Validación OBLIGATORIA: El cliente debe tener su PIN fijado en el mapa de Tacna
-    if (!user.latitude || !user.longitude) {
-      hapticNotification('warning');
-      Alert.alert(
-        'Fija tu Ubicación en el Mapa 📍',
-        'Para que el camión repartidor llegue directo a tu puerta, es obligatorio marcar tu punto de entrega con el PIN en el mapa.',
-        [
-          {
-            text: 'Fijar en Mapa Ahora',
-            onPress: () => {
-              setIsCartModalVisible(false);
-              setIsMapModalVisible(true);
-            },
-          },
-        ]
-      );
-      return;
-    }
-
     hapticImpact('heavy');
-    const newCode = `PED-${Math.floor(1000 + Math.random() * 9000)}`;
 
-    const orderItems: OrderItem[] = cartItemsList.map(({ product, quantity }) => ({
-      id: `item-${Date.now()}-${product!.id}`,
-      name: product!.name,
-      quantity,
-      unitPrice: product!.price,
-      unit: product!.unit,
-    }));
+    const createdCodes: string[] = [];
 
-    // Asignar al Distribuidor Especializado y Vehículo según el rubro único del carrito
-    const detectedCategory: ProductCategory = cartCategory || 'WATER';
-    let assignedDistributor = 'Carlos Mendoza (Camión 02 - Agua)';
+    // Generar un pedido independiente por cada categoría / vehículo especializado
+    cartGroupedByCategory.forEach((group, idx) => {
+      const newCode = `PED-${Math.floor(1000 + Math.random() * 9000)}`;
+      createdCodes.push(newCode);
 
-    if (detectedCategory === 'GAS') {
-      assignedDistributor = 'Manuel Choque (Camión 05 - Gas GLP)';
-    } else if (detectedCategory === 'BAKERY') {
-      assignedDistributor = 'Rosa Quispe (Furgón 01 - Panadería)';
-    } else if (detectedCategory === 'CLEANING') {
-      assignedDistributor = 'Roberto Flores (Camioneta 03 - Limpieza)';
-    }
+      const orderItems: OrderItem[] = group.items.map(({ product, quantity }) => ({
+        id: `item-${Date.now()}-${idx}-${product.id}`,
+        name: product.name,
+        quantity,
+        unitPrice: product.price,
+        unit: product.unit,
+      }));
 
-    const consolidatedOrder: Order = {
-      id: `ord-${Date.now()}`,
-      orderCode: newCode,
-      customerId: user.customerId,
-      customerName: user.name,
-      customerPhone: user.phone,
-      deliveryAddress: user.deliveryAddress || 'Dirección registrada',
-      district: user.district || 'Tacna',
-      addressReference: user.addressReference,
-      latitude: user.latitude || -18.0139,
-      longitude: user.longitude || -70.2519,
-      category: detectedCategory,
-      items: orderItems,
-      totalAmount: totalCartAmount,
-      paymentMethod: cartPaymentMethod,
-      paymentStatus: 'PENDING',
-      amountPaid:
-        cartPaymentMethod === 'CASH'
-          ? cartCashGiven === 'EXACT'
-            ? totalCartAmount
-            : cartCashGiven && parseFloat(cartCashGiven) >= totalCartAmount
-            ? parseFloat(cartCashGiven)
-            : undefined
-          : undefined,
-      changeDue:
-        cartPaymentMethod === 'CASH'
-          ? cartCashGiven === 'EXACT'
-            ? 0
-            : cartCashGiven && parseFloat(cartCashGiven) > totalCartAmount
-            ? parseFloat(cartCashGiven) - totalCartAmount
-            : undefined
-          : undefined,
-      priority: 'HIGH',
-      status: 'PENDING',
-      driverAssigned: assignedDistributor,
-      notes: orderNotes.trim() || undefined,
-      createdAt: new Date().toISOString(),
-    };
+      // Envases entregados según rubro
+      let delivContainers = 0;
+      if (group.category === 'WATER') {
+        delivContainers = group.items.reduce(
+          (sum, i) => sum + (i.product.name.toLowerCase().includes('20l') ? i.quantity : 0),
+          0
+        );
+      } else if (group.category === 'GAS') {
+        delivContainers = group.items.reduce((sum, i) => sum + i.quantity, 0);
+      }
 
-    addOrder(consolidatedOrder);
+      const order: Order = {
+        id: `ord-${Date.now()}-${idx}`,
+        orderCode: newCode,
+        userId: user.id,
+        customerId: user.customerId,
+        customerName: user.name,
+        customerPhone: user.phone,
+        deliveryAddress: user.deliveryAddress || 'Dirección registrada',
+        district: user.district || 'Tacna',
+        addressReference: user.addressReference,
+        latitude: user.latitude || -18.0139,
+        longitude: user.longitude || -70.2519,
+        category: group.category,
+        items: orderItems,
+        totalAmount: group.totalAmount,
+        paymentMethod: cartPaymentMethod,
+        paymentStatus: 'PENDING',
+        amountPaid:
+          cartPaymentMethod === 'CASH'
+            ? cartCashGiven === 'EXACT'
+              ? group.totalAmount
+              : cartCashGiven && parseFloat(cartCashGiven) >= group.totalAmount
+              ? parseFloat(cartCashGiven)
+              : undefined
+            : undefined,
+        changeDue:
+          cartPaymentMethod === 'CASH'
+            ? cartCashGiven === 'EXACT'
+              ? 0
+              : cartCashGiven && parseFloat(cartCashGiven) > group.totalAmount
+              ? parseFloat(cartCashGiven) - group.totalAmount
+              : undefined
+            : undefined,
+        priority: 'NORMAL',
+        status: 'PENDING',
+        driverAssigned: group.driverName || undefined,
+        deliveredContainers: delivContainers > 0 ? delivContainers : undefined,
+        returnedContainers: 0,
+        notes: orderNotes.trim() || undefined,
+        evidenceUri: cartPaymentMethod === 'YAPE_PLIN' ? cartEvidenceUri : undefined,
+        createdAt: new Date().toISOString(),
+      };
+
+      addOrder(order);
+
+      void analyticsService.trackEvent({
+        userId: user.id,
+        eventType: 'order_completed',
+        screen: 'Resumen de Carrito',
+        category: group.category,
+        productName: group.items[0]?.product.name,
+        amount: group.totalAmount,
+        durationSec: analyticsService.getSessionDurationSec(),
+        paymentMethod: cartPaymentMethod,
+        district: user.district || 'Tacna',
+      });
+    });
+
     hapticNotification('success');
 
     // Limpiar carrito y cerrar modal
@@ -304,16 +532,27 @@ export const ClientHomeScreen: React.FC<Props> = ({ navigation, route }) => {
     setIsCartModalVisible(false);
     setOrderNotes('');
     setCartCashGiven('');
+    setCartEvidenceUri(undefined);
 
-    // Conmutar a la vista de seguimiento
-    setCurrentTab('ORDER');
+    // Conmutar a la vista de Pedidos
+    setCurrentTab('ORDERS');
+    setOrdersFilter('ALL');
 
-    Alert.alert(
-      '¡Pedido Consolidado Enviado! 🚀',
-      `Recibimos tu solicitud ${newCode} con ${totalCartItems} productos por ${formatCurrency(
-        totalCartAmount
-      )}. El distribuidor especializado ya lo tiene en su hoja de ruta.`
-    );
+    if (cartGroupedByCategory.length > 1) {
+      Alert.alert(
+        '¡Pedidos confirmados!',
+        `Generamos ${cartGroupedByCategory.length} envíos separados (${createdCodes.join(
+          ', '
+        )}) para cuidar cada rubro.\n\nPuedes seguir el estado de ambos desde aquí.`
+      );
+    } else {
+      Alert.alert(
+        '¡Pedido confirmado!',
+        `Recibimos tu pedido ${createdCodes[0]} por ${formatCurrency(
+          totalCartAmount
+        )}. Te avisaremos apenas salga a reparto.`
+      );
+    }
   };
 
   // Guardar ubicación GPS seleccionada en el mapa
@@ -324,6 +563,7 @@ export const ClientHomeScreen: React.FC<Props> = ({ navigation, route }) => {
     const res = await updateProfile({
       latitude: coords.latitude,
       longitude: coords.longitude,
+      hasConfirmedPin: true,
     });
 
     if (user?.customerId) {
@@ -339,89 +579,321 @@ export const ClientHomeScreen: React.FC<Props> = ({ navigation, route }) => {
 
     if (res.success) {
       Alert.alert(
-        'Ubicación Guardada 🎉',
-        'Tu PIN GPS ha sido fijado en el mapa de Tacna. Tus pedidos llegarán con precisión exacta.'
+        'Ubicación confirmada',
+        'Tu punto de entrega quedó guardado en el mapa.'
       );
     }
   };
 
-  // Repetir pedido anterior
+  // Cargar pedido anterior al carrito para revisar y confirmar con seguridad (sin disparos accidentales)
   const handleRepeatPastOrder = (pastOrder: Order) => {
     if (!user) return;
     hapticImpact('medium');
 
-    const newCode = `PED-${Math.floor(1000 + Math.random() * 9000)}`;
+    const nextCart: Record<string, number> = {};
+    pastOrder.items.forEach((item) => {
+      const matched = products.find(
+        (p) => p.name.trim().toLowerCase() === item.name.trim().toLowerCase()
+      );
+      if (matched) {
+        nextCart[matched.id] = (nextCart[matched.id] || 0) + item.quantity;
+      }
+    });
 
-    const repeatedOrder: Order = {
-      ...pastOrder,
-      id: `ord-${Date.now()}`,
-      orderCode: newCode,
-      status: 'PENDING',
-      paymentStatus: 'PENDING',
-      createdAt: new Date().toISOString(),
-      deliveredAt: undefined,
-    };
+    if (Object.keys(nextCart).length === 0) {
+      Alert.alert(
+        'Productos no disponibles',
+        'Algunos productos de ese pedido ya no están en el catálogo actual.'
+      );
+      return;
+    }
 
-    addOrder(repeatedOrder);
-    hapticNotification('success');
-    setCurrentTab('ORDER');
-
-    Alert.alert(
-      '¡Pedido Repetido! 🔁',
-      `Tu pedido habitual ${newCode} fue generado con éxito.`
-    );
+    setCart(nextCart);
+    setCartPaymentMethod(pastOrder.paymentMethod === 'YAPE_PLIN' ? 'YAPE_PLIN' : 'CASH');
+    setCurrentTab('CATALOG');
+    setIsCartModalVisible(true);
   };
 
-  const handleCallDriver = (phone: string = '987111222') => {
-    Linking.openURL(`tel:${phone}`).catch(() => {});
+  const handleCallDriver = () => {
+    const telUrl = buildTelUrl(assignedDriverPhone);
+    if (!telUrl) {
+      Alert.alert('Contacto no disponible', 'El teléfono del repartidor aún no está registrado.');
+      return;
+    }
+    Linking.openURL(telUrl).catch(() => {});
   };
 
   const handleWhatsAppDriver = () => {
-    const text = encodeURIComponent(
-      `Hola, le saludo de ${user?.name}. Estoy esperando mi pedido ${activeOrder?.orderCode}.`
+    const waUrl = buildWhatsAppUrl(
+      assignedDriverPhone,
+      `Hola, soy ${user?.name || 'cliente'}. Consulto por mi pedido ${activeOrder?.orderCode || ''}.`
     );
-    Linking.openURL(`https://wa.me/51987111222?text=${text}`).catch(() => {});
+    if (!waUrl) {
+      Alert.alert('WhatsApp no disponible', 'El teléfono del repartidor aún no está registrado.');
+      return;
+    }
+    Linking.openURL(waUrl).catch(() => {});
+  };
+
+  const handleCancelPendingOrder = (targetOrder: Order) => {
+    Alert.alert(
+      'Cancelar pedido',
+      `¿Seguro que deseas cancelar tu pedido ${targetOrder.orderCode}? Aún no ha salido a reparto.`,
+      [
+        { text: 'Mantener', style: 'cancel' },
+        {
+          text: 'Sí, cancelar',
+          style: 'destructive',
+          onPress: () => {
+            hapticNotification('warning');
+            updateOrderStatus(targetOrder.id, 'CANCELLED');
+            void analyticsService.trackEvent({
+              userId: user?.id,
+              eventType: 'order_cancelled',
+              screen: 'Mis Pedidos',
+              category: targetOrder.category,
+              amount: targetOrder.totalAmount,
+              district: targetOrder.district,
+            });
+          },
+        },
+      ]
+    );
+  };
+
+  const handleRatePastOrder = (pastOrder: Order, stars: number) => {
+    hapticSelection();
+    updateOrder({
+      ...pastOrder,
+      rating: stars,
+    });
   };
 
   return (
     <SafeAreaView style={styles.safeArea} edges={['top']}>
       <StatusBar barStyle="dark-content" backgroundColor={COLORS.surface} />
 
-      {/* CABECERA PRINCIPAL: IDENTIDAD Y ACCESO A FIJAR PIN */}
+      {/* CABECERA PRINCIPAL: IDENTIDAD, HORARIO Y ACCESO A FIJAR PIN */}
       <View style={styles.topHeader}>
         <View style={styles.headerInfoCol}>
-          <Text style={styles.welcomeGreeting}>¡Hola, {user?.name}! 👋</Text>
-          <TouchableOpacity
-            style={styles.addressClickRow}
-            onPress={() => setIsMapModalVisible(true)}
-            activeOpacity={0.75}
-          >
-            <Ionicons name="location-sharp" size={14} color={COLORS.primary} />
-            <Text style={styles.addressLine} numberOfLines={1}>
-              {user?.deliveryAddress || 'Tacna Centro'}
+          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <Text style={styles.welcomeGreeting} numberOfLines={1}>
+              Hola, {user?.name}
             </Text>
-            <View style={styles.gpsPillTag}>
-              <Text style={styles.gpsPillTagText}>
-                {user?.latitude ? '📍 PIN Listo' : '⚪ Fijar PIN'}
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 5,
+                backgroundColor: isStoreOpenNow ? '#ECFDF5' : '#FFFBEB',
+                borderWidth: 1,
+                borderColor: isStoreOpenNow ? '#A7F3D0' : '#FDE68A',
+                paddingHorizontal: 8,
+                paddingVertical: 3,
+                borderRadius: 999,
+              }}
+            >
+              <View
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: 3,
+                  backgroundColor: isStoreOpenNow ? '#10B981' : '#F59E0B',
+                }}
+              />
+              <Text
+                style={{
+                  fontSize: 10.5,
+                  fontWeight: '700',
+                  color: isStoreOpenNow ? '#065F46' : '#92400E',
+                }}
+              >
+                {isStoreOpenNow ? 'Abierto · ~20 min' : 'Abre 07:00'}
               </Text>
             </View>
-          </TouchableOpacity>
+          </View>
+          <TourAnchor id="client-address" style={{ alignSelf: 'flex-start' }}>
+            <TouchableOpacity
+              style={styles.addressClickRow}
+              onPress={() => setIsMapModalVisible(true)}
+              activeOpacity={0.75}
+            >
+              <Ionicons name="location-sharp" size={14} color={COLORS.primary} />
+              <Text style={styles.addressLine} numberOfLines={1}>
+                {user?.deliveryAddress || 'Tacna Centro'}
+              </Text>
+              <View style={styles.gpsPillTag}>
+                <Ionicons
+                  name={user?.hasConfirmedPin ? 'checkmark-circle' : 'locate-outline'}
+                  size={11}
+                  color={user?.hasConfirmedPin ? '#059669' : COLORS.primary}
+                />
+                <Text
+                  style={[
+                    styles.gpsPillTagText,
+                    user?.hasConfirmedPin && { color: '#059669' },
+                  ]}
+                >
+                  {user?.hasConfirmedPin ? 'PIN exacto' : 'Ubicar puerta'}
+                </Text>
+              </View>
+            </TouchableOpacity>
+          </TourAnchor>
         </View>
       </View>
 
       {/* VISTA 1: CATÁLOGO EN CUADRÍCULA 2X2 CON CARRITO MULTI-PRODUCTO */}
       {currentTab === 'CATALOG' && (
         <ScrollView
+          ref={catalogScrollRef}
           contentContainerStyle={styles.scrollContent}
           showsVerticalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
         >
-          {/* Banner compacto si hay entrega en curso (Soporte Multi-Despacho) */}
+          {/* Buscador rápido de productos */}
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              backgroundColor: COLORS.surface,
+              borderWidth: 1,
+              borderColor: COLORS.border,
+              borderRadius: RADIUS.md,
+              paddingHorizontal: 12,
+              height: 44,
+              marginBottom: SPACING.md,
+              gap: 8,
+            }}
+          >
+            <Ionicons name="search-outline" size={18} color={COLORS.textMuted} />
+            <TextInput
+              style={{ flex: 1, fontSize: 14, color: COLORS.textPrimary }}
+              placeholder="Buscar agua, gas, pan, limpieza..."
+              placeholderTextColor={COLORS.textMuted}
+              value={searchQuery}
+              onChangeText={setSearchQuery}
+              maxLength={60}
+            />
+            {searchQuery.length > 0 && (
+              <TouchableOpacity onPress={() => setSearchQuery('')}>
+                <Ionicons name="close-circle" size={18} color={COLORS.textMuted} />
+              </TouchableOpacity>
+            )}
+          </View>
+
+          {/* Tarjeta inductiva en 1 toque: Repetir último pedido o Pedidos rápidos (primera visita) */}
+          {!searchQuery && activeOrders.length === 0 && pastOrders.length > 0 && (
+            <TouchableOpacity
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                backgroundColor: '#EFF6FF',
+                borderWidth: 1,
+                borderColor: '#BFDBFE',
+                borderRadius: RADIUS.lg,
+                padding: 12,
+                marginBottom: SPACING.md,
+                gap: 10,
+              }}
+              onPress={() => handleRepeatPastOrder(pastOrders[0])}
+              activeOpacity={0.85}
+            >
+              <View
+                style={{
+                  width: 38,
+                  height: 38,
+                  borderRadius: 19,
+                  backgroundColor: COLORS.primary,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Ionicons name="refresh" size={18} color="#FFFFFF" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontSize: 13.5, fontWeight: '800', color: COLORS.textPrimary }}>
+                  Repetir tu último pedido
+                </Text>
+                <Text style={{ fontSize: 11.5, color: COLORS.textSecondary }} numberOfLines={1}>
+                  {pastOrders[0].items.map((i) => `${i.quantity}x ${i.name}`).join(', ')}
+                </Text>
+              </View>
+              <View
+                style={{
+                  backgroundColor: COLORS.primary,
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: RADIUS.sm,
+                }}
+              >
+                <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#FFFFFF' }}>
+                  Pedir
+                </Text>
+              </View>
+            </TouchableOpacity>
+          )}
+
+          {!searchQuery && activeOrders.length === 0 && pastOrders.length === 0 && featuredProducts.length > 0 && (
+            <View
+              style={{
+                backgroundColor: '#F0F9FF',
+                borderWidth: 1,
+                borderColor: '#BAE6FD',
+                borderRadius: RADIUS.lg,
+                padding: 12,
+                marginBottom: SPACING.md,
+              }}
+            >
+              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <Ionicons name="flash" size={15} color="#0284C7" />
+                  <Text style={{ fontSize: 13, fontWeight: '800', color: '#0369A1' }}>
+                    Más pedidos · Entrega ~20 min
+                  </Text>
+                </View>
+              </View>
+              <View style={{ flexDirection: 'row', gap: 8 }}>
+                {featuredProducts.map((fp) => (
+                  <TouchableOpacity
+                    key={fp.id}
+                    style={{
+                      flex: 1,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      backgroundColor: '#FFFFFF',
+                      borderWidth: 1,
+                      borderColor: '#E0F2FE',
+                      borderRadius: RADIUS.md,
+                      paddingHorizontal: 10,
+                      paddingVertical: 8,
+                      gap: 6,
+                    }}
+                    onPress={() => handleAddToCart(fp.id)}
+                    activeOpacity={0.85}
+                  >
+                    <View style={{ flex: 1 }}>
+                      <Text style={{ fontSize: 11.5, fontWeight: '700', color: COLORS.textPrimary }} numberOfLines={1}>
+                        {fp.name}
+                      </Text>
+                      <Text style={{ fontSize: 11, fontWeight: '800', color: COLORS.primary }}>
+                        {formatCurrency(fp.price)}
+                      </Text>
+                    </View>
+                    <Ionicons name="add-circle" size={22} color={COLORS.primary} />
+                  </TouchableOpacity>
+                ))}
+              </View>
+            </View>
+          )}
+          {/* Banner compacto si hay entrega en curso */}
           {activeOrders.length > 0 && (
             <TouchableOpacity
               style={styles.activeOrderBannerCompact}
               onPress={() => {
                 hapticSelection();
-                setCurrentTab('ORDER');
+                setCurrentTab('ORDERS');
+                setOrdersFilter('ACTIVE');
               }}
               activeOpacity={0.85}
             >
@@ -429,73 +901,227 @@ export const ClientHomeScreen: React.FC<Props> = ({ navigation, route }) => {
               <View style={{ flex: 1 }}>
                 <Text style={styles.activeOrderBannerCompactTitle}>
                   {activeOrders.length > 1
-                    ? `¡Tienes ${activeOrders.length} despachos activos en camino!`
+                    ? `${activeOrders.length} pedidos en camino`
                     : activeOrder?.status === 'IN_TRANSIT'
-                    ? '¡Tu carga viene en camino!'
-                    : 'Pedido en preparación en almacén'}
+                    ? 'Tu pedido viene en camino'
+                    : 'Pedido en preparación'}
                 </Text>
                 <Text style={styles.activeOrderBannerCompactSub}>
                   {activeOrders.length > 1
-                    ? `${activeOrders.map((o) => o.orderCode).join(', ')} • Toca para rastrear camiones`
-                    : `${activeOrder?.orderCode} • Toca para ver el distribuidor y radar`}
+                    ? `${activeOrders.map((o) => o.orderCode).join(', ')} • Toca para seguir`
+                    : `${activeOrder?.orderCode} • Toca para ver estado`}
                 </Text>
               </View>
               <Ionicons name="chevron-forward" size={16} color={COLORS.primary} />
             </TouchableOpacity>
           )}
 
-          {/* Filtro Combobox Compacto de Categorías */}
-          <View style={styles.categoryFilterRow}>
-            <TouchableOpacity
-              style={styles.categoryFilterPill}
-              onPress={() => {
-                hapticImpact('light');
-                setIsCategoryModalOpen(true);
-              }}
-              activeOpacity={0.8}
+          {/* Selector de rubros */}
+          <View style={styles.bentoHubContainer}>
+            <View
+              style={[
+                styles.bentoHubHeader,
+                { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+              ]}
             >
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                <Ionicons name="funnel" size={14} color={COLORS.primary} />
-                <Text style={styles.categoryFilterLabel}>Rubro:</Text>
-                <Text style={styles.categoryFilterValue}>
-                  {categories.find((c) => c.key === selectedCategory)?.label || '✨ Todos'}
+              <Text style={styles.bentoHubTitle}>¿Qué necesitas hoy?</Text>
+              <TouchableOpacity
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 4,
+                  backgroundColor: '#EFF6FF',
+                  borderWidth: 1,
+                  borderColor: '#BFDBFE',
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
+                  borderRadius: 999,
+                }}
+                onPress={() => {
+                  hapticSelection();
+                  navigation.navigate('CatalogRestScreen');
+                }}
+                activeOpacity={0.8}
+              >
+                <Ionicons name="sparkles-outline" size={13} color={COLORS.primary} />
+                <Text style={{ fontSize: 11.5, fontWeight: '700', color: COLORS.primary }}>
+                  Catálogo online
                 </Text>
-              </View>
-              <Ionicons name="chevron-down" size={15} color="#64748B" />
-            </TouchableOpacity>
+              </TouchableOpacity>
+            </View>
 
+            <TourAnchor id="client-categories">
+              <View style={styles.bentoGrid}>
+                {/* Tarjeta 1: Agua */}
+                <TouchableOpacity
+                  style={[
+                    styles.bentoCard,
+                    styles.bentoCardWater,
+                    selectedCategory === 'WATER' && styles.bentoCardWaterActive,
+                  ]}
+                  onPress={() => {
+                    hapticImpact('light');
+                    setSelectedCategory(selectedCategory === 'WATER' ? 'ALL' : 'WATER');
+                  }}
+                  activeOpacity={0.85}
+                >
+                  <View style={styles.bentoCardTop}>
+                    <View style={{ width: 34, height: 34, borderRadius: 10, backgroundColor: '#DBEAFE', alignItems: 'center', justifyContent: 'center' }}>
+                      <Ionicons name="water" size={20} color="#0284C7" />
+                    </View>
+                    {cartItemsCountByCategory['WATER'] ? (
+                      <View style={styles.bentoCartCountBadge}>
+                        <Text style={styles.bentoCartCountText}>
+                          {cartItemsCountByCategory['WATER']}
+                        </Text>
+                      </View>
+                    ) : (
+                      <View style={styles.bentoEtaBadge}>
+                        <Text style={styles.bentoEtaText}>~20 min</Text>
+                      </View>
+                    )}
+                  </View>
+                  <Text style={styles.bentoCardName}>Agua</Text>
+                  <Text style={styles.bentoCardDesc}>Bidones y cajas</Text>
+                </TouchableOpacity>
+
+                {/* Tarjeta 2: Gas GLP */}
+                <TouchableOpacity
+                  style={[
+                    styles.bentoCard,
+                    styles.bentoCardGas,
+                    selectedCategory === 'GAS' && styles.bentoCardGasActive,
+                  ]}
+                  onPress={() => {
+                    hapticImpact('light');
+                    setSelectedCategory(selectedCategory === 'GAS' ? 'ALL' : 'GAS');
+                  }}
+                  activeOpacity={0.85}
+                >
+                  <View style={styles.bentoCardTop}>
+                    <View style={{ width: 34, height: 34, borderRadius: 10, backgroundColor: '#FFEDD5', alignItems: 'center', justifyContent: 'center' }}>
+                      <Ionicons name="flame" size={20} color="#EA580C" />
+                    </View>
+                    {cartItemsCountByCategory['GAS'] ? (
+                      <View style={[styles.bentoCartCountBadge, { backgroundColor: '#EA580C' }]}>
+                        <Text style={styles.bentoCartCountText}>
+                          {cartItemsCountByCategory['GAS']}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+                  <Text style={styles.bentoCardName}>Gas GLP</Text>
+                  <Text style={styles.bentoCardDesc}>Balones 10kg y 45kg</Text>
+                </TouchableOpacity>
+
+                {/* Tarjeta 3: Panadería */}
+                <TouchableOpacity
+                  style={[
+                    styles.bentoCard,
+                    styles.bentoCardBakery,
+                    selectedCategory === 'BAKERY' && styles.bentoCardBakeryActive,
+                  ]}
+                  onPress={() => {
+                    hapticImpact('light');
+                    setSelectedCategory(selectedCategory === 'BAKERY' ? 'ALL' : 'BAKERY');
+                  }}
+                  activeOpacity={0.85}
+                >
+                  <View style={styles.bentoCardTop}>
+                    <View style={{ width: 34, height: 34, borderRadius: 10, backgroundColor: '#FEF3C7', alignItems: 'center', justifyContent: 'center' }}>
+                      <Ionicons name="restaurant" size={19} color="#D97706" />
+                    </View>
+                    {cartItemsCountByCategory['BAKERY'] ? (
+                      <View style={[styles.bentoCartCountBadge, { backgroundColor: '#D97706' }]}>
+                        <Text style={styles.bentoCartCountText}>
+                          {cartItemsCountByCategory['BAKERY']}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+                  <Text style={styles.bentoCardName}>Panadería</Text>
+                  <Text style={styles.bentoCardDesc}>Horneado del día</Text>
+                </TouchableOpacity>
+
+                {/* Tarjeta 4: Limpieza */}
+                <TouchableOpacity
+                  style={[
+                    styles.bentoCard,
+                    styles.bentoCardCleaning,
+                    selectedCategory === 'CLEANING' && styles.bentoCardCleaningActive,
+                  ]}
+                  onPress={() => {
+                    hapticImpact('light');
+                    setSelectedCategory(selectedCategory === 'CLEANING' ? 'ALL' : 'CLEANING');
+                  }}
+                  activeOpacity={0.85}
+                >
+                  <View style={styles.bentoCardTop}>
+                    <View style={{ width: 34, height: 34, borderRadius: 10, backgroundColor: '#D1FAE5', alignItems: 'center', justifyContent: 'center' }}>
+                      <Ionicons name="sparkles" size={19} color="#059669" />
+                    </View>
+                    {cartItemsCountByCategory['CLEANING'] ? (
+                      <View style={[styles.bentoCartCountBadge, { backgroundColor: '#059669' }]}>
+                        <Text style={styles.bentoCartCountText}>
+                          {cartItemsCountByCategory['CLEANING']}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+                  <Text style={styles.bentoCardName}>Limpieza</Text>
+                  <Text style={styles.bentoCardDesc}>Hogar y desinfección</Text>
+                </TouchableOpacity>
+            </View>
+            </TourAnchor>
+
+            {/* Botón para limpiar filtro activo */}
             {selectedCategory !== 'ALL' && (
               <TouchableOpacity
-                style={styles.categoryResetBtn}
+                style={styles.bentoResetPill}
                 onPress={() => {
                   hapticSelection();
                   setSelectedCategory('ALL');
                 }}
-                activeOpacity={0.7}
+                activeOpacity={0.8}
               >
-                <Ionicons name="close-circle" size={18} color="#94A3B8" />
+                <Ionicons name="apps" size={14} color={COLORS.primary} />
+                <Text style={styles.bentoResetPillText}>
+                  {categories.find((c) => c.key === selectedCategory)?.label} • Ver todos
+                </Text>
+                <Ionicons name="close-circle" size={15} color={COLORS.primary} />
               </TouchableOpacity>
             )}
           </View>
 
           {/* Cuadrícula 2 Columnas de Productos */}
           <View style={styles.gridContainer}>
-            {filteredProducts.map((product) => {
-              const emoji =
+            {filteredProducts.map((product, index) => {
+              const catVisual =
                 product.category === 'WATER'
-                  ? '💧'
+                  ? { icon: 'water' as const, color: '#2563EB', bg: '#EFF6FF' }
                   : product.category === 'GAS'
-                  ? '🔥'
+                  ? { icon: 'flame' as const, color: '#EA580C', bg: '#FFF7ED' }
                   : product.category === 'BAKERY'
-                  ? '🥖'
-                  : '🧴';
+                  ? { icon: 'restaurant' as const, color: '#D97706', bg: '#FFFBEB' }
+                  : { icon: 'sparkles' as const, color: '#059669', bg: '#ECFDF5' };
 
               const qtyInCart = cart[product.id] || 0;
 
-              return (
-                <View key={product.id} style={styles.gridCard}>
+              const productCard = (
+                <View style={styles.gridCard}>
                   <View style={styles.cardEmojiHeader}>
-                    <Text style={{ fontSize: 26 }}>{emoji}</Text>
+                    <View
+                      style={{
+                        width: 34,
+                        height: 34,
+                        borderRadius: 10,
+                        backgroundColor: catVisual.bg,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <Ionicons name={catVisual.icon} size={18} color={catVisual.color} />
+                    </View>
                     <View style={styles.unitPill}>
                       <Text style={styles.unitPillText}>{product.unit || 'Unidad'}</Text>
                     </View>
@@ -538,304 +1164,578 @@ export const ClientHomeScreen: React.FC<Props> = ({ navigation, route }) => {
                   </View>
                 </View>
               );
+
+              if (index === 0) {
+                return (
+                  <TourAnchor key={product.id} id="client-products">
+                    {productCard}
+                  </TourAnchor>
+                );
+              }
+
+              return <React.Fragment key={product.id}>{productCard}</React.Fragment>;
             })}
           </View>
         </ScrollView>
       )}
 
-      {/* VISTA 2: RASTREADOR EN VIVO DE MI PEDIDO */}
-      {currentTab === 'ORDER' && (
+      {/* Vista de pedidos: despachos activos e historial */}
+      {(currentTab === 'ORDERS' || currentTab === 'ORDER') && (
         <ScrollView
           contentContainerStyle={styles.scrollContent}
           showsVerticalScrollIndicator={false}
         >
-          {/* Selector de Despachos en Curso (Multi-Camión) */}
-          {activeOrders.length > 1 && (
-            <View style={styles.multiDispatchCard}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 8 }}>
-                <Ionicons name="layers" size={15} color={COLORS.primary} />
-                <Text style={styles.multiDispatchTitle}>
-                  Despachos en Curso ({activeOrders.length} camiones en camino)
+          <SyncStatusBar
+            isOnline={isOnline}
+            isSyncing={isSyncing}
+            pendingCount={pendingSyncCount}
+            lastSyncAt={lastSyncAt}
+            lastSyncError={lastSyncError}
+            isCloudConfigured={isCloudConfigured}
+            onSyncPress={() => syncNow(true)}
+            hideWhenSynced
+          />
+
+          {/* Filtros de pedidos */}
+          <View style={styles.ordersFilterBar}>
+            <TouchableOpacity
+              style={[
+                styles.ordersFilterPill,
+                ordersFilter === 'ALL' && styles.ordersFilterPillActive,
+              ]}
+              onPress={() => {
+                hapticSelection();
+                setOrdersFilter('ALL');
+              }}
+              activeOpacity={0.8}
+            >
+              <Text
+                style={[
+                  styles.ordersFilterPillText,
+                  ordersFilter === 'ALL' && styles.ordersFilterPillTextActive,
+                ]}
+              >
+                Todos
+              </Text>
+              <View
+                style={[
+                  styles.ordersFilterCountBadge,
+                  ordersFilter === 'ALL' && styles.ordersFilterCountBadgeActive,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.ordersFilterCountText,
+                    ordersFilter === 'ALL' && styles.ordersFilterCountTextActive,
+                  ]}
+                >
+                  {activeOrders.length + pastOrders.length}
                 </Text>
               </View>
+            </TouchableOpacity>
 
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={{ gap: 8 }}
+            <TouchableOpacity
+              style={[
+                styles.ordersFilterPill,
+                ordersFilter === 'ACTIVE' && styles.ordersFilterPillActive,
+              ]}
+              onPress={() => {
+                hapticSelection();
+                setOrdersFilter('ACTIVE');
+              }}
+              activeOpacity={0.8}
+            >
+              <Ionicons
+                name="bicycle"
+                size={13}
+                color={ordersFilter === 'ACTIVE' ? COLORS.primary : '#64748B'}
+              />
+              <Text
+                style={[
+                  styles.ordersFilterPillText,
+                  ordersFilter === 'ACTIVE' && styles.ordersFilterPillTextActive,
+                ]}
               >
-                {activeOrders.map((ord) => {
-                  const isSel = ord.id === activeOrder?.id;
-                  const catEmoji =
-                    ord.category === 'GAS'
-                      ? '🔥'
-                      : ord.category === 'WATER'
-                      ? '💧'
-                      : ord.category === 'BAKERY'
-                      ? '🥖'
-                      : '🧴';
-                  const catLabel =
-                    ord.category === 'GAS'
-                      ? 'Gas GLP'
-                      : ord.category === 'WATER'
-                      ? 'Agua'
-                      : ord.category === 'BAKERY'
-                      ? 'Panadería'
-                      : 'Limpieza';
+                En Camino
+              </Text>
+              {activeOrders.length > 0 && (
+                <View
+                  style={[
+                    styles.ordersFilterCountBadge,
+                    { backgroundColor: COLORS.warning },
+                  ]}
+                >
+                  <Text style={[styles.ordersFilterCountText, { color: '#FFFFFF' }]}>
+                    {activeOrders.length}
+                  </Text>
+                </View>
+              )}
+            </TouchableOpacity>
 
-                  return (
+            <TouchableOpacity
+              style={[
+                styles.ordersFilterPill,
+                ordersFilter === 'HISTORY' && styles.ordersFilterPillActive,
+              ]}
+              onPress={() => {
+                hapticSelection();
+                setOrdersFilter('HISTORY');
+              }}
+              activeOpacity={0.8}
+            >
+              <Ionicons
+                name="checkmark-circle"
+                size={13}
+                color={ordersFilter === 'HISTORY' ? COLORS.primary : '#64748B'}
+              />
+              <Text
+                style={[
+                  styles.ordersFilterPillText,
+                  ordersFilter === 'HISTORY' && styles.ordersFilterPillTextActive,
+                ]}
+              >
+                Recibidos
+              </Text>
+              <View
+                style={[
+                  styles.ordersFilterCountBadge,
+                  ordersFilter === 'HISTORY' && styles.ordersFilterCountBadgeActive,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.ordersFilterCountText,
+                    ordersFilter === 'HISTORY' && styles.ordersFilterCountTextActive,
+                  ]}
+                >
+                  {pastOrders.length}
+                </Text>
+              </View>
+            </TouchableOpacity>
+          </View>
+
+          {/* CASO: USUARIO TOTALMENTE NUEVO SIN PEDIDOS EN NINGÚN ESTADO */}
+          {activeOrders.length === 0 && pastOrders.length === 0 && (
+            <View style={styles.emptyStateCard}>
+              <View style={styles.emptyStateIconCircle}>
+                <Ionicons name="receipt-outline" size={38} color={COLORS.primary} />
+              </View>
+              <Text style={styles.emptyStateTitle}>Aún no tienes pedidos</Text>
+              <Text style={styles.emptyStateSub}>
+                Elige tus productos y recíbelos en tu puerta.
+              </Text>
+              <TouchableOpacity
+                style={styles.goToCatalogBtn}
+                onPress={() => {
+                  hapticSelection();
+                  setCurrentTab('CATALOG');
+                }}
+                activeOpacity={0.85}
+              >
+                <Ionicons name="cart" size={16} color="#FFFFFF" />
+                <Text style={styles.goToCatalogBtnText}>Hacer primer pedido</Text>
+              </TouchableOpacity>
+            </View>
+          )}
+
+          {/* SECCIÓN 1: PEDIDOS ACTIVOS EN CAMINO (FOCO Y ALTA PRIORIDAD VISUAL) */}
+          {(ordersFilter === 'ALL' || ordersFilter === 'ACTIVE') && activeOrders.length > 0 && (
+            <View style={{ marginBottom: SPACING.lg }}>
+              <View style={styles.sectionHeaderRow}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <View style={styles.pulseDot} />
+                  <Text style={styles.sectionHeaderTitle}>Despacho en Camino</Text>
+                </View>
+                <View style={styles.sectionHeaderBadge}>
+                  <Text style={styles.sectionHeaderBadgeText}>
+                    {activeOrders.length === 1 ? '1 activo' : `${activeOrders.length} activos`}
+                  </Text>
+                </View>
+              </View>
+
+              {/* Selector de Despachos Concurrentes (Multi-Camión) */}
+              {activeOrders.length > 1 && (
+                <View style={styles.multiDispatchCard}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 8 }}>
+                    <Ionicons name="layers" size={15} color={COLORS.primary} />
+                    <Text style={styles.multiDispatchTitle}>
+                      {activeOrders.length} camiones asignados para tu entrega
+                    </Text>
+                  </View>
+
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    contentContainerStyle={{ gap: 8 }}
+                  >
+                    {activeOrders.map((ord) => {
+                      const isSel = ord.id === activeOrder?.id;
+                      const catEmoji =
+                        ord.category === 'GAS'
+                          ? '🔥'
+                          : ord.category === 'WATER'
+                          ? '💧'
+                          : ord.category === 'BAKERY'
+                          ? '🥖'
+                          : '🧴';
+                      const catLabel =
+                        ord.category === 'GAS'
+                          ? 'Gas GLP'
+                          : ord.category === 'WATER'
+                          ? 'Agua'
+                          : ord.category === 'BAKERY'
+                          ? 'Panadería'
+                          : 'Limpieza';
+
+                      return (
+                        <TouchableOpacity
+                          key={ord.id}
+                          style={[styles.multiDispatchTab, isSel && styles.multiDispatchTabActive]}
+                          onPress={() => {
+                            hapticSelection();
+                            setSelectedActiveOrderId(ord.id);
+                          }}
+                          activeOpacity={0.8}
+                        >
+                          <Text style={{ fontSize: 16 }}>{catEmoji}</Text>
+                          <View>
+                            <Text
+                              style={[
+                                styles.multiDispatchTabText,
+                                isSel && styles.multiDispatchTabTextActive,
+                              ]}
+                            >
+                              {catLabel} • {ord.orderCode}
+                            </Text>
+                            <Text
+                              style={[
+                                styles.multiDispatchTabSub,
+                                isSel && styles.multiDispatchTabSubActive,
+                              ]}
+                            >
+                              {ord.status === 'IN_TRANSIT' ? 'En Ruta 🚚' : 'Preparando 📦'}
+                            </Text>
+                          </View>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </ScrollView>
+                </View>
+              )}
+
+              {/* Tarjeta Viva de Seguimiento del Pedido Seleccionado */}
+              {activeOrder && (
+                <View style={styles.trackerCard}>
+                  <View style={styles.trackerHeaderRow}>
+                    <View
+                      style={[
+                        styles.statusBadge,
+                        activeOrder.status === 'IN_TRANSIT' && styles.statusBadgeInTransit,
+                      ]}
+                    >
+                      <View
+                        style={[
+                          styles.pulseDot,
+                          activeOrder.status === 'IN_TRANSIT' && styles.pulseDotInTransit,
+                        ]}
+                      />
+                      <Text style={styles.statusBadgeText}>
+                        {activeOrder.status === 'IN_TRANSIT'
+                          ? 'EN CAMINO A TU DIRECCIÓN'
+                          : 'PEDIDO RECIBIDO'}
+                      </Text>
+                    </View>
+                    <Text style={styles.trackerOrderCode}>{activeOrder.orderCode}</Text>
+                  </View>
+
+                  {/* Stepper Visual de Progreso */}
+                  <View style={styles.stepperContainer}>
+                    <View style={styles.stepCol}>
+                      <View style={[styles.stepCircle, styles.stepCircleCompleted]}>
+                        <Ionicons name="checkmark" size={14} color="#FFFFFF" />
+                      </View>
+                      <Text style={styles.stepLabelActive}>Recibido</Text>
+                    </View>
+
+                    <View
+                      style={[
+                        styles.stepLine,
+                        activeOrder.status === 'IN_TRANSIT' && styles.stepLineActive,
+                      ]}
+                    />
+
+                    <View style={styles.stepCol}>
+                      <View
+                        style={[
+                          styles.stepCircle,
+                          activeOrder.status === 'IN_TRANSIT'
+                            ? styles.stepCircleActive
+                            : styles.stepCirclePending,
+                        ]}
+                      >
+                        <Ionicons
+                          name="bicycle"
+                          size={14}
+                          color={activeOrder.status === 'IN_TRANSIT' ? '#FFFFFF' : '#94A3B8'}
+                        />
+                      </View>
+                      <Text
+                        style={
+                          activeOrder.status === 'IN_TRANSIT'
+                            ? styles.stepLabelActive
+                            : styles.stepLabelMuted
+                        }
+                      >
+                        En Ruta
+                      </Text>
+                    </View>
+
+                    <View style={styles.stepLine} />
+
+                    <View style={styles.stepCol}>
+                      <View style={[styles.stepCircle, styles.stepCirclePending]}>
+                        <Ionicons name="storefront" size={14} color="#94A3B8" />
+                      </View>
+                      <Text style={styles.stepLabelMuted}>Entrega</Text>
+                    </View>
+                  </View>
+
+                  {/* Ficha del Conductor con Contacto Rápido */}
+                  <View style={styles.driverBox}>
+                    <View style={styles.driverAvatar}>
+                      <Ionicons name="person" size={20} color={COLORS.primary} />
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.driverNameTitle}>
+                        {activeOrder.driverAssigned || 'Carlos Mendoza (Camión 02)'}
+                      </Text>
+                      <Text style={styles.driverSubText}>Distribuidor oficial asignado</Text>
+                    </View>
+                    <View style={styles.driverActionsRow}>
+                      <TouchableOpacity
+                        style={styles.driverActionBtn}
+                        onPress={() => handleCallDriver()}
+                        activeOpacity={0.8}
+                      >
+                        <Ionicons name="call" size={16} color="#FFFFFF" />
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={[styles.driverActionBtn, { backgroundColor: '#16A34A' }]}
+                        onPress={handleWhatsAppDriver}
+                        activeOpacity={0.8}
+                      >
+                        <Ionicons name="logo-whatsapp" size={18} color="#FFFFFF" />
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+
+                  {/* Desglose de Artículos Consolidados */}
+                  <View style={styles.orderSummaryCard}>
+                    <Text style={styles.orderSummaryTitle}>Artículos del Despacho</Text>
+                    {activeOrder.items.map((item, idx) => (
+                      <View key={idx} style={styles.summaryItemRow}>
+                        <Text style={styles.summaryItemName}>
+                          {item.quantity}x {item.name}
+                        </Text>
+                        <Text style={styles.summaryItemPrice}>
+                          {formatCurrency(item.quantity * item.unitPrice)}
+                        </Text>
+                      </View>
+                    ))}
+                    <View style={styles.divider} />
+                    <View style={styles.totalRowSummary}>
+                      <Text style={styles.totalRowSummaryLabel}>Total a Pagar:</Text>
+                      <Text style={styles.totalRowSummaryValue}>
+                        {formatCurrency(activeOrder.totalAmount)}
+                      </Text>
+                    </View>
+                    <Text style={styles.paymentMethodNotice}>
+                      Pago: {activeOrder.paymentMethod === 'CASH' ? 'Efectivo al recibir' : 'Yape / Plin Digital'}
+                    </Text>
+
                     <TouchableOpacity
-                      key={ord.id}
-                      style={[styles.multiDispatchTab, isSel && styles.multiDispatchTabActive]}
+                      style={[styles.repeatOrderBtn, { marginTop: 10, justifyContent: 'center', paddingVertical: 8 }]}
                       onPress={() => {
                         hapticSelection();
-                        setSelectedActiveOrderId(ord.id);
+                        navigation.navigate('OrderDetailScreen', { orderId: activeOrder.id });
                       }}
                       activeOpacity={0.8}
                     >
-                      <Text style={{ fontSize: 16 }}>{catEmoji}</Text>
-                      <View>
-                        <Text
-                          style={[
-                            styles.multiDispatchTabText,
-                            isSel && styles.multiDispatchTabTextActive,
-                          ]}
-                        >
-                          {catLabel} • {ord.orderCode}
-                        </Text>
-                        <Text
-                          style={[
-                            styles.multiDispatchTabSub,
-                            isSel && styles.multiDispatchTabSubActive,
-                          ]}
-                        >
-                          {ord.status === 'IN_TRANSIT' ? 'En Ruta 🚚' : 'Preparando 📦'}
-                        </Text>
-                      </View>
+                      <Ionicons name="camera-outline" size={14} color={COLORS.primary} />
+                      <Text style={styles.repeatOrderBtnText}>Ver detalle y adjuntar comprobante</Text>
                     </TouchableOpacity>
-                  );
-                })}
-              </ScrollView>
+
+                    {activeOrder.status === 'PENDING' && (
+                      <TouchableOpacity
+                        style={{
+                          marginTop: 8,
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: 5,
+                          paddingVertical: 8,
+                          borderRadius: RADIUS.sm,
+                          borderWidth: 1,
+                          borderColor: '#FECACA',
+                          backgroundColor: '#FEF2F2',
+                        }}
+                        onPress={() => handleCancelPendingOrder(activeOrder)}
+                        activeOpacity={0.8}
+                      >
+                        <Ionicons name="close-circle-outline" size={14} color="#DC2626" />
+                        <Text style={{ fontSize: 12, fontWeight: '700', color: '#DC2626' }}>
+                          Cancelar pedido
+                        </Text>
+                      </TouchableOpacity>
+                    )}
+                  </View>
+                </View>
+              )}
             </View>
           )}
 
-          {activeOrder ? (
-            <View style={styles.trackerCard}>
-              <View style={styles.trackerHeaderRow}>
-                <View
-                  style={[
-                    styles.statusBadge,
-                    activeOrder.status === 'IN_TRANSIT' && styles.statusBadgeInTransit,
-                  ]}
-                >
-                  <View
-                    style={[
-                      styles.pulseDot,
-                      activeOrder.status === 'IN_TRANSIT' && styles.pulseDotInTransit,
-                    ]}
-                  />
-                  <Text style={styles.statusBadgeText}>
-                    {activeOrder.status === 'IN_TRANSIT'
-                      ? 'EN RUTA A TU LOCAL'
-                      : 'ORDEN RECIBIDA'}
-                  </Text>
-                </View>
-                <Text style={styles.trackerOrderCode}>{activeOrder.orderCode}</Text>
+          {/* MENSAJE CALMANTE SI FILTRA POR "EN CAMINO" PERO NO TIENE ACTIVOS */}
+          {ordersFilter === 'ACTIVE' && activeOrders.length === 0 && pastOrders.length > 0 && (
+            <View style={styles.emptyStateCard}>
+              <View style={styles.emptyStateIconCircle}>
+                <Ionicons name="checkmark-done-circle" size={38} color="#059669" />
               </View>
+              <Text style={styles.emptyStateTitle}>¡Todo entregado!</Text>
+              <Text style={styles.emptyStateSub}>
+                No tienes entregas pendientes en camino en este momento.
+              </Text>
+              <TouchableOpacity
+                style={styles.goToCatalogBtn}
+                onPress={() => {
+                  hapticSelection();
+                  setCurrentTab('CATALOG');
+                }}
+                activeOpacity={0.85}
+              >
+                <Ionicons name="cart" size={16} color="#FFFFFF" />
+                <Text style={styles.goToCatalogBtnText}>Hacer un Nuevo Pedido</Text>
+              </TouchableOpacity>
+            </View>
+          )}
 
-              {/* Stepper Visual de Progreso */}
-              <View style={styles.stepperContainer}>
-                <View style={styles.stepCol}>
-                  <View style={[styles.stepCircle, styles.stepCircleCompleted]}>
-                    <Ionicons name="checkmark" size={14} color="#FFFFFF" />
-                  </View>
-                  <Text style={styles.stepLabelActive}>Recibido</Text>
-                </View>
+          {/* BANNER TRANQUILIZADOR EN "TODOS" SI NO HAY ACTIVOS PERO SÍ HISTORIAL */}
+          {ordersFilter === 'ALL' && activeOrders.length === 0 && pastOrders.length > 0 && (
+            <View style={styles.allDeliveredBanner}>
+              <Ionicons name="checkmark-circle" size={18} color="#059669" />
+              <Text style={styles.allDeliveredBannerText}>
+                No tienes entregas pendientes en camino. Revisa tus pedidos anteriores:
+              </Text>
+            </View>
+          )}
 
-                <View
-                  style={[
-                    styles.stepLine,
-                    activeOrder.status === 'IN_TRANSIT' && styles.stepLineActive,
-                  ]}
-                />
-
-                <View style={styles.stepCol}>
-                  <View
-                    style={[
-                      styles.stepCircle,
-                      activeOrder.status === 'IN_TRANSIT'
-                        ? styles.stepCircleActive
-                        : styles.stepCirclePending,
-                    ]}
-                  >
-                    <Ionicons
-                      name="bicycle"
-                      size={14}
-                      color={activeOrder.status === 'IN_TRANSIT' ? '#FFFFFF' : '#94A3B8'}
-                    />
-                  </View>
-                  <Text
-                    style={
-                      activeOrder.status === 'IN_TRANSIT'
-                        ? styles.stepLabelActive
-                        : styles.stepLabelMuted
-                    }
-                  >
-                    En Ruta
-                  </Text>
+          {/* SECCIÓN 2: HISTORIAL DE PEDIDOS RECIBIDOS (ORDENADOS RECIENTES ARRIBA + REPETIR EN 1 TOQUE) */}
+          {(ordersFilter === 'ALL' || ordersFilter === 'HISTORY') && pastOrders.length > 0 && (
+            <View>
+              <View style={styles.sectionHeaderRow}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <Ionicons name="time-outline" size={16} color={COLORS.textSecondary} />
+                  <Text style={styles.sectionHeaderTitle}>Historial de Entregas</Text>
                 </View>
-
-                <View style={styles.stepLine} />
-
-                <View style={styles.stepCol}>
-                  <View style={[styles.stepCircle, styles.stepCirclePending]}>
-                    <Ionicons name="storefront" size={14} color="#94A3B8" />
-                  </View>
-                  <Text style={styles.stepLabelMuted}>Entrega</Text>
-                </View>
-              </View>
-
-              {/* Ficha del Conductor con Contacto Rápido */}
-              <View style={styles.driverBox}>
-                <View style={styles.driverAvatar}>
-                  <Ionicons name="person" size={20} color={COLORS.primary} />
-                </View>
-                <View style={{ flex: 1 }}>
-                  <Text style={styles.driverNameTitle}>
-                    {activeOrder.driverAssigned || 'Carlos Mendoza (Camión 02)'}
-                  </Text>
-                  <Text style={styles.driverSubText}>Distribuidor oficial en camino</Text>
-                </View>
-                <View style={styles.driverActionsRow}>
-                  <TouchableOpacity
-                    style={styles.driverActionBtn}
-                    onPress={() => handleCallDriver()}
-                    activeOpacity={0.8}
-                  >
-                    <Ionicons name="call" size={16} color="#FFFFFF" />
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={[styles.driverActionBtn, { backgroundColor: '#16A34A' }]}
-                    onPress={handleWhatsAppDriver}
-                    activeOpacity={0.8}
-                  >
-                    <Ionicons name="logo-whatsapp" size={18} color="#FFFFFF" />
-                  </TouchableOpacity>
-                </View>
-              </View>
-
-              {/* Desglose de Artículos Consolidados */}
-              <View style={styles.orderSummaryCard}>
-                <Text style={styles.orderSummaryTitle}>Artículos del Despacho</Text>
-                {activeOrder.items.map((item, idx) => (
-                  <View key={idx} style={styles.summaryItemRow}>
-                    <Text style={styles.summaryItemName}>
-                      {item.quantity}x {item.name}
-                    </Text>
-                    <Text style={styles.summaryItemPrice}>
-                      {formatCurrency(item.quantity * item.unitPrice)}
-                    </Text>
-                  </View>
-                ))}
-                <View style={styles.divider} />
-                <View style={styles.totalRowSummary}>
-                  <Text style={styles.totalRowSummaryLabel}>Total a Pagar:</Text>
-                  <Text style={styles.totalRowSummaryValue}>
-                    {formatCurrency(activeOrder.totalAmount)}
-                  </Text>
-                </View>
-                <Text style={styles.paymentMethodNotice}>
-                  Pago: {activeOrder.paymentMethod === 'CASH' ? 'Efectivo al recibir' : 'Yape / Plin Digital'}
+                <Text style={{ fontSize: 11, color: COLORS.textMuted }}>
+                  {pastOrders.length} {pastOrders.length === 1 ? 'pedido' : 'pedidos'}
                 </Text>
               </View>
-            </View>
-          ) : (
-            <View style={styles.emptyStateCard}>
-              <View style={styles.emptyStateIconCircle}>
-                <Ionicons name="cube-outline" size={36} color={COLORS.primary} />
-              </View>
-              <Text style={styles.emptyStateTitle}>Sin Pedidos en Curso</Text>
-              <Text style={styles.emptyStateSub}>
-                En este momento no tienes despachos en camino. Agrega productos de tu preferencia al carrito.
-              </Text>
-              <TouchableOpacity
-                style={styles.goToCatalogBtn}
-                onPress={() => {
-                  hapticSelection();
-                  setCurrentTab('CATALOG');
-                }}
-                activeOpacity={0.85}
-              >
-                <Ionicons name="cart" size={16} color="#FFFFFF" />
-                <Text style={styles.goToCatalogBtnText}>Ir al Catálogo de Productos</Text>
-              </TouchableOpacity>
-            </View>
-          )}
-        </ScrollView>
-      )}
 
-      {/* VISTA 3: HISTORIAL CON RE-PEDIDO EN 1 CLIC */}
-      {currentTab === 'HISTORY' && (
-        <ScrollView
-          contentContainerStyle={styles.scrollContent}
-          showsVerticalScrollIndicator={false}
-        >
-          {pastOrders.length > 0 ? (
-            <View style={{ gap: 12 }}>
-              {pastOrders.map((past) => (
-                <View key={past.id} style={styles.historyCard}>
-                  <View style={styles.historyCardTop}>
-                    <View>
-                      <Text style={styles.historyOrderCode}>{past.orderCode}</Text>
-                      <Text style={styles.historyDate}>{formatDateTime(past.createdAt)}</Text>
+              <View style={{ gap: 12 }}>
+                {pastOrders.map((past) => (
+                  <View key={past.id} style={styles.historyCard}>
+                    <View style={styles.historyCardTop}>
+                      <View>
+                        <Text style={styles.historyOrderCode}>{past.orderCode}</Text>
+                        <Text style={styles.historyDate}>{formatDateTime(past.createdAt)}</Text>
+                      </View>
+                      <View style={styles.deliveredPill}>
+                        <Ionicons name="checkmark-circle" size={13} color="#059669" />
+                        <Text style={styles.deliveredPillText}>Recibido</Text>
+                      </View>
                     </View>
-                    <View style={styles.deliveredPill}>
-                      <Ionicons name="checkmark-circle" size={13} color="#059669" />
-                      <Text style={styles.deliveredPillText}>Entregado</Text>
-                    </View>
-                  </View>
 
-                  <Text style={styles.historyItemsSummary} numberOfLines={2}>
-                    {past.items.map((i) => `${i.quantity}x ${i.name}`).join(', ')}
-                  </Text>
-
-                  <View style={styles.historyCardBottom}>
-                    <Text style={styles.historyTotalText}>
-                      {formatCurrency(past.totalAmount)}
+                    <Text style={styles.historyItemsSummary} numberOfLines={2}>
+                      {past.items.map((i) => `${i.quantity}x ${i.name}`).join(', ')}
                     </Text>
 
-                    <TouchableOpacity
-                      style={styles.repeatOrderBtn}
-                      onPress={() => handleRepeatPastOrder(past)}
-                      activeOpacity={0.8}
+                    <View style={styles.historyCardBottom}>
+                      <Text style={styles.historyTotalText}>
+                        {formatCurrency(past.totalAmount)}
+                      </Text>
+
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                        <TouchableOpacity
+                          style={[styles.repeatOrderBtn, { backgroundColor: '#F8FAFC', borderColor: '#CBD5E1' }]}
+                          onPress={() => {
+                            hapticSelection();
+                            navigation.navigate('OrderDetailScreen', { orderId: past.id });
+                          }}
+                          activeOpacity={0.8}
+                        >
+                          <Ionicons name="document-text-outline" size={13} color={COLORS.textSecondary} />
+                          <Text style={[styles.repeatOrderBtnText, { color: COLORS.textSecondary }]}>Detalle</Text>
+                        </TouchableOpacity>
+
+                        <TouchableOpacity
+                          style={styles.repeatOrderBtn}
+                          onPress={() => handleRepeatPastOrder(past)}
+                          activeOpacity={0.8}
+                        >
+                          <Ionicons name="refresh" size={14} color={COLORS.primary} />
+                          <Text style={styles.repeatOrderBtnText}>Repetir</Text>
+                        </TouchableOpacity>
+                      </View>
+                    </View>
+                    {/* Calificación rápida 1-5 estrellas del servicio recibido */}
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        marginTop: 10,
+                        paddingTop: 8,
+                        borderTopWidth: 1,
+                        borderTopColor: '#F1F5F9',
+                      }}
                     >
-                      <Ionicons name="refresh" size={14} color={COLORS.primary} />
-                      <Text style={styles.repeatOrderBtnText}>Repetir Pedido</Text>
-                    </TouchableOpacity>
+                      <Text style={{ fontSize: 11.5, fontWeight: '600', color: COLORS.textSecondary }}>
+                        {past.rating
+                          ? `Tu calificación: ${past.rating}/5`
+                          : 'Califica este servicio:'}
+                      </Text>
+                      <View style={{ flexDirection: 'row', gap: 4 }}>
+                        {[1, 2, 3, 4, 5].map((star) => (
+                          <TouchableOpacity
+                            key={star}
+                            onPress={() => handleRatePastOrder(past, star)}
+                            hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
+                          >
+                            <Ionicons
+                              name={(past.rating || 0) >= star ? 'star' : 'star-outline'}
+                              size={18}
+                              color={(past.rating || 0) >= star ? '#F59E0B' : '#CBD5E1'}
+                            />
+                          </TouchableOpacity>
+                        ))}
+                      </View>
+                    </View>
                   </View>
-                </View>
-              ))}
+                ))}
+              </View>
             </View>
-          ) : (
+          )}
+
+          {/* MENSAJE SI FILTRA POR "RECIBIDOS" PERO NO TIENE HISTORIAL */}
+          {ordersFilter === 'HISTORY' && pastOrders.length === 0 && activeOrders.length > 0 && (
             <View style={styles.emptyStateCard}>
               <View style={styles.emptyStateIconCircle}>
-                <Ionicons name="receipt-outline" size={36} color={COLORS.textMuted} />
+                <Ionicons name="time-outline" size={38} color={COLORS.textMuted} />
               </View>
-              <Text style={styles.emptyStateTitle}>Sin Compras Anteriores</Text>
+              <Text style={styles.emptyStateTitle}>Sin entregas completadas</Text>
               <Text style={styles.emptyStateSub}>
-                Tus pedidos completados quedarán registrados aquí para que puedas repetirlos en 1 solo clic.
+                Tienes {activeOrders.length} despacho(s) en camino. Aparecerán aquí una vez que los recibas.
               </Text>
-              <TouchableOpacity
-                style={styles.goToCatalogBtn}
-                onPress={() => {
-                  hapticSelection();
-                  setCurrentTab('CATALOG');
-                }}
-                activeOpacity={0.85}
-              >
-                <Ionicons name="cart" size={16} color="#FFFFFF" />
-                <Text style={styles.goToCatalogBtnText}>Hacer mi Primer Pedido</Text>
-              </TouchableOpacity>
             </View>
           )}
         </ScrollView>
@@ -846,10 +1746,7 @@ export const ClientHomeScreen: React.FC<Props> = ({ navigation, route }) => {
         <View style={styles.floatingCartContainer} pointerEvents="box-none">
           <TouchableOpacity
             style={styles.floatingCartBar}
-            onPress={() => {
-              hapticImpact('medium');
-              setIsCartModalVisible(true);
-            }}
+            onPress={handleOpenCartModal}
             activeOpacity={0.88}
           >
             <View style={styles.floatingCartLeft}>
@@ -874,333 +1771,41 @@ export const ClientHomeScreen: React.FC<Props> = ({ navigation, route }) => {
         </View>
       )}
 
-      {/* FOOTER EN BURBUJAS FLOTANTES CON MÁSCARA DE PROTECCIÓN INFERIOR */}
-      <View style={styles.dockOuterContainer} pointerEvents="box-none">
-        {/* Máscara inferior suave para evitar que el texto choque al hacer scroll */}
-        <View style={styles.dockBackdropBlur} />
+      {/* Barra de navegación inferior unificada */}
+      <FloatingBottomDock
+        activeTab={currentTab === 'CATALOG' ? 'PRODUCTS' : 'ORDERS'}
+        navigation={navigation}
+        onClientTabSelect={(tab) => setCurrentTab(tab)}
+        ordersTabTourId="client-orders-tab"
+      />
 
-        <View style={styles.dockCapsule}>
-          {/* Burbuja 1: Catálogo */}
-          <TouchableOpacity
-            style={[styles.dockItem, currentTab === 'CATALOG' && styles.dockItemActive]}
-            onPress={() => {
-              hapticSelection();
-              setCurrentTab('CATALOG');
-            }}
-            activeOpacity={0.78}
-          >
-            <Ionicons
-              name={currentTab === 'CATALOG' ? 'cube' : 'cube-outline'}
-              size={20}
-              color={currentTab === 'CATALOG' ? COLORS.primary : '#64748B'}
-            />
-            <Text
-              style={[
-                styles.dockLabel,
-                currentTab === 'CATALOG' ? styles.dockLabelActive : styles.dockLabelInactive,
-              ]}
-            >
-              Catálogo
-            </Text>
-          </TouchableOpacity>
-
-          {/* Burbuja 2: Mi Pedido */}
-          <TouchableOpacity
-            style={[styles.dockItem, currentTab === 'ORDER' && styles.dockItemActive]}
-            onPress={() => {
-              hapticSelection();
-              setCurrentTab('ORDER');
-            }}
-            activeOpacity={0.78}
-          >
-            <View style={styles.dockIconWrapper}>
-              <Ionicons
-                name={currentTab === 'ORDER' ? 'bicycle' : 'bicycle-outline'}
-                size={20}
-                color={currentTab === 'ORDER' ? COLORS.primary : '#64748B'}
-              />
-              {activeOrders.length > 0 && (
-                <View style={styles.dockBadgeRed}>
-                  <Text style={styles.dockBadgeText}>{activeOrders.length}</Text>
-                </View>
-              )}
-            </View>
-            <Text
-              style={[
-                styles.dockLabel,
-                currentTab === 'ORDER' ? styles.dockLabelActive : styles.dockLabelInactive,
-              ]}
-            >
-              Mi Pedido
-            </Text>
-          </TouchableOpacity>
-
-          {/* Burbuja 3: Historial */}
-          <TouchableOpacity
-            style={[styles.dockItem, currentTab === 'HISTORY' && styles.dockItemActive]}
-            onPress={() => {
-              hapticSelection();
-              setCurrentTab('HISTORY');
-            }}
-            activeOpacity={0.78}
-          >
-            <Ionicons
-              name={currentTab === 'HISTORY' ? 'receipt' : 'receipt-outline'}
-              size={18}
-              color={currentTab === 'HISTORY' ? COLORS.primary : '#64748B'}
-            />
-            <Text
-              style={[
-                styles.dockLabel,
-                currentTab === 'HISTORY' ? styles.dockLabelActive : styles.dockLabelInactive,
-              ]}
-            >
-              Historial
-            </Text>
-          </TouchableOpacity>
-
-          {/* Burbuja 4: Mi Perfil */}
-          <TouchableOpacity
-            style={styles.dockItem}
-            onPress={() => {
-              hapticSelection();
-              navigation.navigate('ProfileScreen');
-            }}
-            activeOpacity={0.78}
-          >
-            <Ionicons
-              name="person-outline"
-              size={18}
-              color="#64748B"
-            />
-            <Text style={[styles.dockLabel, styles.dockLabelInactive]}>
-              Mi Perfil
-            </Text>
-          </TouchableOpacity>
-        </View>
-      </View>
-
-      {/* MODAL DE REVISIÓN Y DESPACHO DEL CARRITO CONSOLIDADO */}
-      <Modal
+      {/* Modal modular de carrito y confirmación de pedido */}
+      <ClientCartModal
         visible={isCartModalVisible}
-        transparent={true}
-        animationType="slide"
-        onRequestClose={() => setIsCartModalVisible(false)}
-      >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.cartModalCard}>
-            <View style={styles.modalHeaderRow}>
-              <View>
-                <Text style={styles.modalTitle}>Tu Carrito de Pedido</Text>
-                <Text style={styles.modalSubtitle}>
-                  {totalCartItems} {totalCartItems === 1 ? 'artículo consolidado' : 'artículos consolidados'}
-                </Text>
-              </View>
-              <TouchableOpacity onPress={() => setIsCartModalVisible(false)}>
-                <Ionicons name="close-circle" size={24} color={COLORS.textMuted} />
-              </TouchableOpacity>
-            </View>
-
-            <ScrollView showsVerticalScrollIndicator={false} style={{ maxHeight: 360 }}>
-              {/* Lista de Artículos en el Carrito */}
-              <View style={{ gap: 8 }}>
-                {cartItemsList.map(({ product, quantity, subtotal }) => (
-                  <View key={product!.id} style={styles.cartItemRow}>
-                    <View style={{ flex: 1 }}>
-                      <Text style={styles.cartItemName}>{product!.name}</Text>
-                      <Text style={styles.cartItemUnit}>
-                        {formatCurrency(product!.price)} x {product!.unit || 'und'}
-                      </Text>
-                    </View>
-
-                    {/* Stepper de cantidad */}
-                    <View style={styles.cartItemStepper}>
-                      <TouchableOpacity
-                        style={styles.cartStepperBtn}
-                        onPress={() => handleUpdateCartQuantity(product!.id, -1)}
-                      >
-                        <Ionicons name="remove" size={14} color={COLORS.textPrimary} />
-                      </TouchableOpacity>
-                      <Text style={styles.cartStepperValue}>{quantity}</Text>
-                      <TouchableOpacity
-                        style={styles.cartStepperBtn}
-                        onPress={() => handleUpdateCartQuantity(product!.id, 1)}
-                      >
-                        <Ionicons name="add" size={14} color={COLORS.textPrimary} />
-                      </TouchableOpacity>
-                    </View>
-
-                    <Text style={styles.cartItemSubtotal}>{formatCurrency(subtotal)}</Text>
-                  </View>
-                ))}
-              </View>
-
-              {/* Confirmación de Dirección y GPS */}
-              <View style={styles.cartAddressCard}>
-                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <Text style={styles.cartAddressTitle}>Punto de Entrega</Text>
-                  <TouchableOpacity
-                    onPress={() => {
-                      setIsCartModalVisible(false);
-                      setIsMapModalVisible(true);
-                    }}
-                  >
-                    <Text style={styles.cartChangeGpsLink}>
-                      {user?.latitude ? 'Cambiar PIN GPS' : 'Fijar en Mapa'}
-                    </Text>
-                  </TouchableOpacity>
-                </View>
-                <Text style={styles.cartAddressText}>
-                  📍 {user?.deliveryAddress || 'Tacna Centro'}
-                </Text>
-                {user?.addressReference ? (
-                  <Text style={styles.cartAddressRef}>Ref: {user.addressReference}</Text>
-                ) : null}
-
-                {!user?.latitude && (
-                  <TouchableOpacity
-                    style={styles.missingGpsPillAlert}
-                    onPress={() => {
-                      setIsCartModalVisible(false);
-                      setIsMapModalVisible(true);
-                    }}
-                    activeOpacity={0.8}
-                  >
-                    <Ionicons name="location" size={14} color="#DC2626" />
-                    <Text style={styles.missingGpsPillAlertText}>
-                      Obligatorio: Toca aquí para fijar tu PIN en el mapa
-                    </Text>
-                  </TouchableOpacity>
-                )}
-              </View>
-
-              {/* Método de Pago */}
-              <View style={styles.paymentSection}>
-                <Text style={styles.paymentLabel}>Forma de Pago:</Text>
-                <View style={styles.paymentOptionsRow}>
-                  <TouchableOpacity
-                    style={[
-                      styles.paymentOptionBtn,
-                      cartPaymentMethod === 'CASH' && styles.paymentOptionActive,
-                    ]}
-                    onPress={() => setCartPaymentMethod('CASH')}
-                  >
-                    <Text style={{ fontSize: 16 }}>💵</Text>
-                    <Text
-                      style={[
-                        styles.paymentOptionText,
-                        cartPaymentMethod === 'CASH' && styles.paymentOptionTextActive,
-                      ]}
-                    >
-                      Efectivo
-                    </Text>
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    style={[
-                      styles.paymentOptionBtn,
-                      cartPaymentMethod === 'YAPE_PLIN' && styles.paymentOptionActive,
-                    ]}
-                    onPress={() => setCartPaymentMethod('YAPE_PLIN')}
-                  >
-                    <Text style={{ fontSize: 16 }}>📱</Text>
-                    <Text
-                      style={[
-                        styles.paymentOptionText,
-                        cartPaymentMethod === 'YAPE_PLIN' && styles.paymentOptionTextActive,
-                      ]}
-                    >
-                      Yape / Plin
-                    </Text>
-                  </TouchableOpacity>
-                </View>
-
-                {/* Selección de Billete si es Efectivo */}
-                {cartPaymentMethod === 'CASH' && (
-                  <View style={{ marginTop: 10 }}>
-                    <Text style={styles.paymentSubLabel}>
-                      ¿Con cuánto pagarás? (Para que el repartidor lleve vuelto):
-                    </Text>
-                    <View style={styles.cashQuickChipsRow}>
-                      <TouchableOpacity
-                        style={[
-                          styles.cashQuickChip,
-                          cartCashGiven === 'EXACT' && styles.cashQuickChipActive,
-                        ]}
-                        onPress={() => {
-                          hapticSelection();
-                          setCartCashGiven(cartCashGiven === 'EXACT' ? '' : 'EXACT');
-                        }}
-                      >
-                        <Text
-                          style={[
-                            styles.cashQuickChipText,
-                            cartCashGiven === 'EXACT' && styles.cashQuickChipTextActive,
-                          ]}
-                        >
-                          Exacto ({formatCurrency(totalCartAmount)})
-                        </Text>
-                      </TouchableOpacity>
-
-                      {[50, 100].map((denomination) => (
-                        <TouchableOpacity
-                          key={denomination}
-                          style={[
-                            styles.cashQuickChip,
-                            cartCashGiven === String(denomination) && styles.cashQuickChipActive,
-                          ]}
-                          onPress={() => {
-                            hapticSelection();
-                            setCartCashGiven(cartCashGiven === String(denomination) ? '' : String(denomination));
-                          }}
-                        >
-                          <Text
-                            style={[
-                              styles.cashQuickChipText,
-                              cartCashGiven === String(denomination) && styles.cashQuickChipTextActive,
-                            ]}
-                          >
-                            Billete S/ {denomination}
-                          </Text>
-                        </TouchableOpacity>
-                      ))}
-                    </View>
-                  </View>
-                )}
-              </View>
-
-              {/* Instrucción o Nota Especial */}
-              <View style={{ marginVertical: 8 }}>
-                <Text style={styles.paymentLabel}>Instrucciones para el Distribuidor:</Text>
-                <TextInput
-                  style={styles.notesInput}
-                  value={orderNotes}
-                  onChangeText={setOrderNotes}
-                  placeholder="Ej. Tocar timbre o portón negro"
-                  placeholderTextColor={COLORS.textMuted}
-                />
-              </View>
-            </ScrollView>
-
-            {/* Total y Botón de Despacho */}
-            <View style={styles.totalRow}>
-              <Text style={styles.totalRowLabel}>Total a Pagar:</Text>
-              <Text style={styles.totalRowValue}>{formatCurrency(totalCartAmount)}</Text>
-            </View>
-
-            <TouchableOpacity
-              style={styles.confirmOrderFinalBtn}
-              onPress={handleConfirmCartOrder}
-              activeOpacity={0.88}
-            >
-              <Ionicons name="flash" size={18} color="#FFFFFF" />
-              <Text style={styles.confirmOrderFinalBtnText}>
-                Confirmar y Despachar Pedido
-              </Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-      </Modal>
+        user={user}
+        totalCartItems={totalCartItems}
+        totalCartAmount={totalCartAmount}
+        cartGroupedByCategory={cartGroupedByCategory}
+        suggestedComplements={suggestedComplements}
+        cartPaymentMethod={cartPaymentMethod}
+        cartCashGiven={cartCashGiven}
+        quickCashDenominations={quickCashDenominations}
+        estimatedCartChange={estimatedCartChange}
+        cartEvidenceUri={cartEvidenceUri}
+        orderNotes={orderNotes}
+        onClose={handleCloseCartModalWithoutOrder}
+        onUpdateQuantity={handleUpdateCartQuantity}
+        onAddComplement={handleAddToCart}
+        onOpenMapPicker={() => {
+          setIsCartModalVisible(false);
+          setIsMapModalVisible(true);
+        }}
+        onChangePaymentMethod={setCartPaymentMethod}
+        onChangeCashGiven={setCartCashGiven}
+        onChangeEvidenceUri={setCartEvidenceUri}
+        onChangeOrderNotes={setOrderNotes}
+        onConfirmOrder={handleConfirmCartOrder}
+      />
 
       {/* Modal para fijar ubicación GPS en el mapa */}
       <LocationPickerModal
@@ -1213,70 +1818,6 @@ export const ClientHomeScreen: React.FC<Props> = ({ navigation, route }) => {
         subtitle="Mueve el mapa para que el distribuidor llegue a tu puerta exacta"
         addressHint={user?.deliveryAddress || 'Tacna Centro'}
       />
-
-      {/* MODAL BOTTOM-SHEET PARA SELECCIONAR CATEGORÍA/RUBRO DEL CATÁLOGO */}
-      <Modal
-        visible={isCategoryModalOpen}
-        transparent={true}
-        animationType="fade"
-        onRequestClose={() => setIsCategoryModalOpen(false)}
-      >
-        <TouchableOpacity
-          style={styles.categoryModalBackdrop}
-          activeOpacity={1}
-          onPress={() => setIsCategoryModalOpen(false)}
-        >
-          <View
-            style={styles.categoryModalSheet}
-            onStartShouldSetResponder={() => true}
-          >
-            <View style={styles.categoryModalHeader}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                <Ionicons name="funnel" size={18} color={COLORS.primary} />
-                <Text style={styles.categoryModalTitle}>Filtrar Catálogo por Rubro</Text>
-              </View>
-              <TouchableOpacity onPress={() => setIsCategoryModalOpen(false)}>
-                <Ionicons name="close-circle" size={24} color="#94A3B8" />
-              </TouchableOpacity>
-            </View>
-
-            <ScrollView showsVerticalScrollIndicator={false} style={{ maxHeight: 320 }}>
-              {categories.map((cat) => {
-                const isSelected = selectedCategory === cat.key;
-                return (
-                  <TouchableOpacity
-                    key={cat.key}
-                    style={[
-                      styles.categoryOptionItem,
-                      isSelected && styles.categoryOptionItemActive,
-                    ]}
-                    onPress={() => {
-                      hapticSelection();
-                      setSelectedCategory(cat.key);
-                      setIsCategoryModalOpen(false);
-                    }}
-                    activeOpacity={0.7}
-                  >
-                    <Ionicons
-                      name={isSelected ? 'radio-button-on' : 'radio-button-off'}
-                      size={18}
-                      color={isSelected ? COLORS.primary : '#94A3B8'}
-                    />
-                    <Text
-                      style={[
-                        styles.categoryOptionText,
-                        isSelected && styles.categoryOptionTextActive,
-                      ]}
-                    >
-                      {cat.label}
-                    </Text>
-                  </TouchableOpacity>
-                );
-              })}
-            </ScrollView>
-          </View>
-        </TouchableOpacity>
-      </Modal>
     </SafeAreaView>
   );
 };
@@ -1317,8 +1858,11 @@ const styles = StyleSheet.create({
     maxWidth: 160,
   },
   gpsPillTag: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
     backgroundColor: '#EFF6FF',
-    paddingHorizontal: 6,
+    paddingHorizontal: 7,
     paddingVertical: 2,
     borderRadius: RADIUS.full,
     borderWidth: 1,
@@ -1379,46 +1923,213 @@ const styles = StyleSheet.create({
     color: COLORS.textSecondary,
     marginTop: 1,
   },
-  /* Filtro Combobox de Categorías (Píldora Única) */
-  categoryFilterRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
+  /* Selector de rubros */
+  bentoHubContainer: {
     marginBottom: SPACING.md,
   },
-  categoryFilterPill: {
-    flex: 1,
+  bentoHubHeader: {
+    marginBottom: 10,
+  },
+  bentoHubTitle: {
+    fontSize: 15,
+    fontWeight: '800',
+    color: COLORS.textPrimary,
+  },
+  bentoHubSubtitle: {
+    fontSize: 12,
+    color: COLORS.textSecondary,
+    marginTop: 2,
+  },
+  bentoGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+  },
+  bentoCard: {
+    width: (width - 44 - 10) / 2,
+    borderRadius: RADIUS.lg,
+    padding: 12,
+    borderWidth: 1.5,
+    borderColor: '#E2E8F0',
+    backgroundColor: '#FFFFFF',
+    elevation: 2,
+    shadowColor: '#0F172A',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.05,
+    shadowRadius: 4,
+  },
+  bentoCardWater: {
+    backgroundColor: '#F0F9FF',
+    borderColor: '#BAE6FD',
+  },
+  bentoCardWaterActive: {
+    borderColor: '#0284C7',
+    borderWidth: 2,
+    backgroundColor: '#E0F2FE',
+  },
+  bentoCardGas: {
+    backgroundColor: '#FFF7ED',
+    borderColor: '#FED7AA',
+  },
+  bentoCardGasActive: {
+    borderColor: '#EA580C',
+    borderWidth: 2,
+    backgroundColor: '#FFEDD5',
+  },
+  bentoCardBakery: {
+    backgroundColor: '#FEFCE8',
+    borderColor: '#FEF08A',
+  },
+  bentoCardBakeryActive: {
+    borderColor: '#CA8A04',
+    borderWidth: 2,
+    backgroundColor: '#FEF9C3',
+  },
+  bentoCardCleaning: {
+    backgroundColor: '#F0FDF4',
+    borderColor: '#BBF7D0',
+  },
+  bentoCardCleaningActive: {
+    borderColor: '#16A34A',
+    borderWidth: 2,
+    backgroundColor: '#DCFCE7',
+  },
+  bentoCardTop: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    backgroundColor: COLORS.surface,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderRadius: RADIUS.md,
-    borderWidth: 1.5,
-    borderColor: '#E2E8F0',
-    elevation: 1,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.05,
-    shadowRadius: 2,
+    marginBottom: 6,
   },
-  categoryFilterLabel: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: COLORS.textSecondary,
+  bentoEmoji: {
+    fontSize: 24,
   },
-  categoryFilterValue: {
+  bentoCartCountBadge: {
+    backgroundColor: COLORS.primary,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: RADIUS.full,
+  },
+  bentoCartCountText: {
+    fontSize: 9,
+    fontWeight: '800',
+    color: '#FFFFFF',
+  },
+  bentoEtaBadge: {
+    backgroundColor: '#E0F2FE',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: RADIUS.full,
+  },
+  bentoEtaText: {
+    fontSize: 9,
+    fontWeight: '800',
+    color: '#0369A1',
+  },
+  bentoCardName: {
     fontSize: 13,
     fontWeight: '800',
     color: COLORS.textPrimary,
   },
-  categoryResetBtn: {
-    padding: 6,
-    justifyContent: 'center',
-    alignItems: 'center',
+  bentoCardDesc: {
+    fontSize: 10,
+    color: COLORS.textSecondary,
+    marginTop: 1,
+    marginBottom: 8,
   },
-  /* Cuadrícula 2x2 */
+  bentoTruckTag: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#E0F2FE',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: RADIUS.sm,
+    alignSelf: 'flex-start',
+  },
+  bentoTruckTagText: {
+    fontSize: 9,
+    fontWeight: '700',
+    color: '#0369A1',
+  },
+  bentoResetPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: '#EFF6FF',
+    borderWidth: 1,
+    borderColor: '#BFDBFE',
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: RADIUS.md,
+    marginTop: 10,
+  },
+  bentoResetPillText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: COLORS.primary,
+  },
+  /* Multi-Vehículo Cart */
+  multiVehicleCartBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: '#EFF6FF',
+    borderWidth: 1,
+    borderColor: '#BFDBFE',
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    marginBottom: 10,
+  },
+  multiVehicleCartBannerText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#1D4ED8',
+    flex: 1,
+    lineHeight: 15,
+  },
+  cartCategoryGroupCard: {
+    backgroundColor: '#F8FAFC',
+    borderRadius: RADIUS.md,
+    padding: 10,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+  },
+  cartCategoryGroupHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingBottom: 6,
+    borderBottomWidth: 1,
+    borderBottomColor: '#E2E8F0',
+  },
+  cartCategoryGroupTruck: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: COLORS.textPrimary,
+  },
+  cartCategoryGroupSubtotal: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: COLORS.primary,
+  },
+  returnableNoticePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: '#FEF3C7',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: RADIUS.sm,
+    marginTop: 6,
+  },
+  returnableNoticePillText: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: '#92400E',
+    flex: 1,
+  },
+  /* Cuadrícula de productos */
   gridContainer: {
     flexDirection: 'row',
     flexWrap: 'wrap',
@@ -1854,6 +2565,97 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: COLORS.primary,
   },
+  /* Filtros de pedidos */
+  ordersFilterBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: SPACING.md,
+  },
+  ordersFilterPill: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 8,
+    paddingHorizontal: 8,
+    borderRadius: RADIUS.md,
+    backgroundColor: '#F1F5F9',
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    gap: 5,
+  },
+  ordersFilterPillActive: {
+    backgroundColor: '#EFF6FF',
+    borderColor: COLORS.primary,
+  },
+  ordersFilterPillText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#64748B',
+  },
+  ordersFilterPillTextActive: {
+    color: COLORS.primary,
+    fontWeight: '800',
+  },
+  ordersFilterCountBadge: {
+    backgroundColor: '#E2E8F0',
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: 10,
+  },
+  ordersFilterCountBadgeActive: {
+    backgroundColor: COLORS.primary,
+  },
+  ordersFilterCountText: {
+    fontSize: 10,
+    fontWeight: '800',
+    color: '#475569',
+  },
+  ordersFilterCountTextActive: {
+    color: '#FFFFFF',
+  },
+  sectionHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 10,
+    marginTop: 4,
+  },
+  sectionHeaderTitle: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: COLORS.textPrimary,
+  },
+  sectionHeaderBadge: {
+    backgroundColor: '#EFF6FF',
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: RADIUS.full,
+  },
+  sectionHeaderBadgeText: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: COLORS.primary,
+  },
+  allDeliveredBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: '#F0FDF4',
+    borderWidth: 1,
+    borderColor: '#BBF7D0',
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    marginBottom: SPACING.md,
+  },
+  allDeliveredBannerText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#166534',
+    flex: 1,
+  },
   /* Barra Flotante de Carrito Activo */
   floatingCartContainer: {
     position: 'absolute',
@@ -2247,54 +3049,6 @@ const styles = StyleSheet.create({
   confirmOrderFinalBtnText: {
     color: '#FFFFFF',
     fontSize: 14,
-    fontWeight: '800',
-  },
-  /* Modal Combobox de Categorías */
-  categoryModalBackdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(15, 23, 42, 0.55)',
-    justifyContent: 'flex-end',
-  },
-  categoryModalSheet: {
-    backgroundColor: COLORS.surface,
-    borderTopLeftRadius: RADIUS.xl,
-    borderTopRightRadius: RADIUS.xl,
-    padding: SPACING.lg,
-    paddingBottom: Platform.OS === 'ios' ? 36 : 20,
-    maxHeight: '65%',
-  },
-  categoryModalHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingBottom: 12,
-    borderBottomWidth: 1,
-    borderBottomColor: COLORS.border,
-    marginBottom: 8,
-  },
-  categoryModalTitle: {
-    fontSize: 16,
-    fontWeight: '800',
-    color: COLORS.secondary,
-  },
-  categoryOptionItem: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    paddingVertical: 12,
-    paddingHorizontal: 12,
-    borderRadius: RADIUS.md,
-  },
-  categoryOptionItemActive: {
-    backgroundColor: '#EFF6FF',
-  },
-  categoryOptionText: {
-    fontSize: 14,
-    color: COLORS.textPrimary,
-    fontWeight: '600',
-  },
-  categoryOptionTextActive: {
-    color: COLORS.primary,
     fontWeight: '800',
   },
 });

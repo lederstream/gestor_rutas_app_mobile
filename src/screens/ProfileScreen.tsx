@@ -26,8 +26,13 @@ import { hapticImpact, hapticSelection } from '../utils/haptics';
 import { Header } from '../components/common/Header';
 import { LocationPickerModal } from '../components/common/LocationPickerModal';
 import { FloatingBottomDock } from '../components/common/FloatingBottomDock';
+import { SyncStatusBar } from '../presentation/components/SyncStatusBar';
+import { DistrictManagerModal } from '../presentation/components/DistrictManagerModal';
+import { useOnboardingTour } from '../presentation/context/OnboardingTourContext';
+import { evaluatePasswordStrength } from '../utils/security';
 import {
   getSavedDistricts,
+  subscribeSavedDistricts,
   addDistrict,
   updateDistrict,
   deleteDistrict,
@@ -37,10 +42,44 @@ import {
 type Props = NativeStackScreenProps<RootStackParamList, 'ProfileScreen'>;
 
 export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
-  const { user, logout, updateProfile, updatePassword, accounts } = useAuth();
-  const { orders, statistics, getStatisticsForUser } = useOrders();
+  const {
+    user,
+    logout,
+    updateProfile,
+    updatePassword,
+    accounts,
+    isFirebaseEnabled,
+    emailVerified,
+    resendVerificationEmail,
+  } = useAuth();
+  const {
+    orders,
+    statistics,
+    getStatisticsForUser,
+    getOrdersByAuthenticatedUser,
+    isOnline,
+    isSyncing,
+    pendingSyncCount,
+    lastSyncAt,
+    lastSyncError,
+    isCloudConfigured,
+    syncNow,
+  } = useOrders();
   const { customers, getCustomerById, updateCustomer } = useCustomers();
   const { products } = useProducts();
+  const { requestReplayTour } = useOnboardingTour();
+
+  const handleReplayOnboarding = async () => {
+    hapticImpact('light');
+    await requestReplayTour();
+    if (user?.role === 'CLIENT') {
+      navigation.navigate('ClientHomeScreen', { tab: 'CATALOG' });
+    } else if (user?.role === 'DISTRIBUTOR') {
+      navigation.navigate('MapRouteScreen');
+    } else {
+      navigation.navigate('OrderListScreen');
+    }
+  };
 
   // Métricas del usuario actual
   const userStats = useMemo(() => {
@@ -70,6 +109,18 @@ export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
   const [showNewPass, setShowNewPass] = useState(false);
   const [showConfirmPass, setShowConfirmPass] = useState(false);
 
+  // Enfriamiento y estado del envío de correo de verificación
+  const [resendCooldownSec, setResendCooldownSec] = useState(0);
+  const [hasSentVerificationOnce, setHasSentVerificationOnce] = useState(false);
+
+  useEffect(() => {
+    if (resendCooldownSec <= 0) return;
+    const timer = setInterval(() => {
+      setResendCooldownSec((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [resendCooldownSec]);
+
   // Estados de Gestión de Zonas y Distritos (Admin)
   const [districts, setDistricts] = useState<string[]>([]);
   const [isDistrictModalVisible, setIsDistrictModalVisible] = useState(false);
@@ -81,16 +132,16 @@ export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
   const isDistributor = user?.role === 'DISTRIBUTOR';
   const isClient = user?.role === 'CLIENT';
 
-  // Cargar distritos activos de Tacna
+  // Suscripción en tiempo real a distritos activos
   useEffect(() => {
-    getSavedDistricts().then(setDistricts);
+    return subscribeSavedDistricts(setDistricts);
   }, []);
 
-  // Pedidos del cliente si es rol cliente
+  // Pedidos asociados al cliente (aislamiento estricto por UID / customerId)
   const clientOrdersCount = orders.filter(
     (o) =>
-      o.customerId === user?.customerId ||
-      o.customerName.toLowerCase() === user?.name.toLowerCase()
+      Boolean(user?.id && o.userId === user.id) ||
+      Boolean(user?.customerId && o.customerId === user.customerId)
   ).length;
 
   // Conteo reactivo de choferes para el atajo de administración
@@ -145,6 +196,7 @@ export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
     const res = await updateProfile({
       latitude: coords.latitude,
       longitude: coords.longitude,
+      hasConfirmedPin: true,
     });
 
     if (user?.customerId) {
@@ -184,8 +236,12 @@ export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
       Alert.alert('Campos Incompletos', 'Por favor completa todos los campos de contraseña.');
       return;
     }
-    if (newPass.length < 6) {
-      Alert.alert('Seguridad de Contraseña', 'La nueva contraseña debe tener al menos 6 caracteres o dígitos.');
+    const strength = evaluatePasswordStrength(newPass);
+    if (!strength.isValid) {
+      Alert.alert(
+        'Contraseña débil',
+        strength.hint || 'Usa al menos 8 caracteres combinando letras y números.'
+      );
       return;
     }
     if (newPass !== confirmPass) {
@@ -293,10 +349,9 @@ export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
       <StatusBar barStyle="dark-content" backgroundColor={COLORS.surface} />
 
       <Header
-        title="Mi Perfil"
-        subtitle="Cuenta y preferencias"
-        showBackButton={true}
-        onBackPress={() => navigation.goBack()}
+        title={isAdmin ? 'Menú' : 'Mi Perfil'}
+        subtitle={isAdmin ? 'Administración y cuenta' : 'Cuenta y preferencias'}
+        showBackButton={false}
       />
 
       <ScrollView
@@ -306,7 +361,7 @@ export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
         ]}
         showsVerticalScrollIndicator={false}
       >
-        {/* Cabecera de usuario */}
+        {/* Cabecera compacta de usuario (identidad + contacto integrado) */}
         <View style={styles.userCardCompact}>
           <View
             style={[
@@ -318,112 +373,161 @@ export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
                 : styles.avatarClient,
             ]}
           >
-            <Text style={styles.avatarEmojiCompact}>
-              {isAdmin ? '👑' : isDistributor ? '👨‍✈️' : '🏪'}
-            </Text>
+            <Ionicons
+              name={
+                isAdmin
+                  ? 'shield-checkmark'
+                  : isDistributor
+                  ? 'bicycle'
+                  : 'person'
+              }
+              size={24}
+              color={
+                isAdmin ? '#7C3AED' : isDistributor ? '#0284C7' : '#059669'
+              }
+            />
           </View>
 
           <View style={styles.userMetaCol}>
-            <Text style={styles.userNameCompact} numberOfLines={1}>
-              {user?.name || 'Usuario'}
-            </Text>
-            <Text style={styles.userUsernameCompact} numberOfLines={1}>
-              @{user?.username || 'usuario'}
-            </Text>
-
-            <View
-              style={[
-                styles.roleBadgeCompact,
-                isAdmin
-                  ? styles.roleBadgeAdmin
-                  : isDistributor
-                  ? styles.roleBadgeDist
-                  : styles.roleBadgeClient,
-              ]}
-            >
-              <Ionicons
-                name={
-                  isAdmin
-                    ? 'shield-checkmark'
-                    : isDistributor
-                    ? 'bicycle'
-                    : 'storefront'
-                }
-                size={11}
-                color={
-                  isAdmin ? '#6B21A8' : isDistributor ? '#0369A1' : '#047857'
-                }
-              />
-              <Text
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <Text style={styles.userNameCompact} numberOfLines={1}>
+                {user?.name || 'Usuario'}
+              </Text>
+              <View
                 style={[
-                  styles.roleBadgeTextCompact,
+                  styles.roleBadgeCompact,
+                  { marginTop: 0 },
                   isAdmin
-                    ? styles.roleBadgeTextAdmin
+                    ? styles.roleBadgeAdmin
                     : isDistributor
-                    ? styles.roleBadgeTextDist
-                    : styles.roleBadgeTextClient,
+                    ? styles.roleBadgeDist
+                    : styles.roleBadgeClient,
                 ]}
               >
-                {isAdmin
-                  ? 'ADMIN'
-                  : isDistributor
-                  ? 'DISTRIBUIDOR'
-                  : 'CLIENTE'}
-              </Text>
+                <Text
+                  style={[
+                    styles.roleBadgeTextCompact,
+                    isAdmin
+                      ? styles.roleBadgeTextAdmin
+                      : isDistributor
+                      ? styles.roleBadgeTextDist
+                      : styles.roleBadgeTextClient,
+                  ]}
+                >
+                  {isAdmin ? 'ADMIN' : isDistributor ? 'REPARTO' : 'CLIENTE'}
+                </Text>
+              </View>
             </View>
+
+            <Text style={styles.userUsernameCompact} numberOfLines={1}>
+              {user?.email || `@${user?.username || 'usuario'}`}
+            </Text>
+            {user?.phone ? (
+              <Text style={styles.userUsernameCompact} numberOfLines={1}>
+                {user.phone} • {user.district || 'Tacna'}
+              </Text>
+            ) : null}
           </View>
 
-          {/* Botón de edición compacto en la esquina */}
           <TouchableOpacity
             style={styles.editProfileBtnCompact}
             onPress={handleOpenEditModal}
             activeOpacity={0.8}
           >
-            <Ionicons name="create-outline" size={13} color={COLORS.primary} />
+            <Ionicons name="create-outline" size={14} color={COLORS.primary} />
             <Text style={styles.editProfileBtnTextCompact}>Editar</Text>
           </TouchableOpacity>
         </View>
 
-        {/* Información de contacto */}
-        <View style={styles.card}>
-          <Text style={styles.cardHeaderTitle}>Información de Contacto</Text>
+        {/* Bloque exclusivo ADMIN: Administración operativa */}
+        {isAdmin && (
+          <View style={styles.card}>
+            <Text style={styles.cardHeaderTitle}>Administración</Text>
 
-          <View style={styles.infoRow}>
-            <View style={styles.iconSquare}>
-              <Ionicons name="mail-outline" size={18} color={COLORS.primary} />
-            </View>
-            <View style={styles.infoCol}>
-              <Text style={styles.infoLabel}>Correo Electrónico</Text>
-              <Text style={styles.infoValue}>{user?.email || 'No registrado'}</Text>
-            </View>
+            <TouchableOpacity
+              style={styles.actionRowBtn}
+              onPress={() => {
+                hapticImpact('light');
+                navigation.navigate('DriverListScreen');
+              }}
+              activeOpacity={0.7}
+            >
+              <View style={[styles.actionRowIcon, { backgroundColor: '#EFF6FF' }]}>
+                <Ionicons name="people" size={18} color={COLORS.primary} />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.actionRowTitle}>Flota y conductores</Text>
+                <Text style={styles.actionRowSub}>
+                  {distributorsCount} {distributorsCount === 1 ? 'conductor activo' : 'conductores activos'}
+                </Text>
+              </View>
+              <Ionicons name="chevron-forward" size={18} color={COLORS.textMuted} />
+            </TouchableOpacity>
+
+            <View style={styles.infoDivider} />
+
+            <TouchableOpacity
+              style={styles.actionRowBtn}
+              onPress={handleOpenDistrictsModal}
+              activeOpacity={0.7}
+            >
+              <View style={[styles.actionRowIcon, { backgroundColor: '#ECFDF5' }]}>
+                <Ionicons name="map" size={18} color="#059669" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.actionRowTitle}>Zonas y distritos</Text>
+                <Text style={styles.actionRowSub}>
+                  {districts.length} {districts.length === 1 ? 'zona de cobertura' : 'zonas de cobertura'}
+                </Text>
+              </View>
+              <Ionicons name="chevron-forward" size={18} color={COLORS.textMuted} />
+            </TouchableOpacity>
+
+            <View style={styles.infoDivider} />
+
+            <TouchableOpacity
+              style={styles.actionRowBtn}
+              onPress={() => {
+                hapticImpact('light');
+                navigation.navigate('RouteSummaryModalOrScreen');
+              }}
+              activeOpacity={0.7}
+            >
+              <View style={[styles.actionRowIcon, { backgroundColor: '#FEF3C7' }]}>
+                <Ionicons name="cash-outline" size={18} color="#D97706" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.actionRowTitle}>Liquidación y carga</Text>
+                <Text style={styles.actionRowSub}>
+                  Recaudado hoy: {formatCurrency(statistics.totalRevenue)}
+                </Text>
+              </View>
+              <Ionicons name="chevron-forward" size={18} color={COLORS.textMuted} />
+            </TouchableOpacity>
+
+            <View style={styles.infoDivider} />
+
+            <TouchableOpacity
+              style={styles.actionRowBtn}
+              onPress={() => {
+                hapticImpact('light');
+                navigation.navigate('AnalyticsDashboardScreen');
+              }}
+              activeOpacity={0.7}
+            >
+              <View style={[styles.actionRowIcon, { backgroundColor: '#EDE9FE' }]}>
+                <Ionicons name="analytics-outline" size={18} color="#7C3AED" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.actionRowTitle}>Analítica y simulador</Text>
+                <Text style={styles.actionRowSub}>
+                  Embudo, horarios, productos y 100 clientes demo
+                </Text>
+              </View>
+              <Ionicons name="chevron-forward" size={18} color={COLORS.textMuted} />
+            </TouchableOpacity>
           </View>
-
-          <View style={styles.infoDivider} />
-
-          <View style={styles.infoRow}>
-            <View style={styles.iconSquare}>
-              <Ionicons name="call-outline" size={18} color={COLORS.primary} />
-            </View>
-            <View style={styles.infoCol}>
-              <Text style={styles.infoLabel}>Teléfono de Contacto</Text>
-              <Text style={styles.infoValue}>{user?.phone || 'No registrado'}</Text>
-            </View>
-          </View>
-
-          <View style={styles.infoDivider} />
-
-          <View style={styles.infoRow}>
-            <View style={styles.iconSquare}>
-              <Ionicons name="location-outline" size={18} color={COLORS.primary} />
-            </View>
-            <View style={styles.infoCol}>
-              <Text style={styles.infoLabel}>Zona Operativa</Text>
-              <Text style={styles.infoValue}>
-                {user?.district ? `${user.district}, Tacna` : 'Tacna, Perú'}
-              </Text>
-            </View>
-          </View>
-        </View>
+        )}
 
         {/* Datos según rol */}
         {isDistributor && (
@@ -440,12 +544,12 @@ export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
                   <Text style={styles.infoValue}>
                     {user?.specialtyLabel ||
                       (user?.specialtyCategory === 'GAS'
-                        ? '🔥 Distribuidor de Gas GLP'
+                        ? 'Distribuidor de Gas GLP'
                         : user?.specialtyCategory === 'BAKERY'
-                        ? '🥖 Distribuidora de Panadería'
+                        ? 'Distribuidora de Panadería'
                         : user?.specialtyCategory === 'CLEANING'
-                        ? '🧴 Distribuidor de Productos de Limpieza'
-                        : '💧 Distribuidor de Agua Purificada')}
+                        ? 'Distribuidor de Productos de Limpieza'
+                        : 'Distribuidor de Agua Purificada')}
                   </Text>
                 </View>
               </View>
@@ -504,36 +608,9 @@ export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
           </>
         )}
 
-        {isAdmin && (
-          <View style={styles.card}>
-            <Text style={styles.cardHeaderTitle}>Supervisión General</Text>
-
-            <View style={styles.statsGrid}>
-              <View style={styles.statBox}>
-                <Text style={styles.statNumber}>{orders.length}</Text>
-                <Text style={styles.statLabel}>Total Pedidos</Text>
-              </View>
-
-              <View style={styles.statBox}>
-                <Text style={[styles.statNumber, { color: COLORS.primary }]}>
-                  {customers.length}
-                </Text>
-                <Text style={styles.statLabel}>Clientes</Text>
-              </View>
-
-              <View style={styles.statBox}>
-                <Text style={[styles.statNumber, { color: '#D97706' }]}>
-                  {products.length}
-                </Text>
-                <Text style={styles.statLabel}>Productos</Text>
-              </View>
-            </View>
-          </View>
-        )}
-
         {isClient && (
           <View style={styles.card}>
-            <Text style={styles.cardHeaderTitle}>Dirección de Entrega Registrada</Text>
+            <Text style={styles.cardHeaderTitle}>Dirección de entrega</Text>
 
             <View style={styles.infoRow}>
               <View style={[styles.iconSquare, { backgroundColor: '#ECFDF5' }]}>
@@ -591,7 +668,7 @@ export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
                       : styles.gpsStatusPillTextInactive,
                   ]}
                 >
-                  {user?.latitude ? '📍 Listo' : '⚪ Pendiente'}
+                  {user?.latitude ? 'Listo' : 'Pendiente'}
                 </Text>
               </View>
             </View>
@@ -626,79 +703,97 @@ export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
           </View>
         )}
 
-        {/* Centro de Control y Administración para el Administrador */}
-        {isAdmin && (
-          <View style={styles.card}>
-            <Text style={styles.cardHeaderTitle}>Centro de Control y Administración</Text>
-
-            {/* Fila 1: Gestión de Flota y Distribuidores */}
-            <TouchableOpacity
-              style={styles.actionRowBtn}
-              onPress={() => {
-                hapticImpact('light');
-                navigation.navigate('DriverListScreen');
-              }}
-              activeOpacity={0.7}
-            >
-              <View style={[styles.actionRowIcon, { backgroundColor: '#EFF6FF' }]}>
-                <Ionicons name="people" size={18} color={COLORS.primary} />
-              </View>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.actionRowTitle}>Flota y Distribuidores</Text>
-                <Text style={styles.actionRowSub}>
-                  {distributorsCount} conductores registrados en ruta (Gestionar)
-                </Text>
-              </View>
-              <Ionicons name="chevron-forward" size={18} color={COLORS.textMuted} />
-            </TouchableOpacity>
-
-            <View style={styles.infoDivider} />
-
-            {/* Fila 2: Gestión de Zonas y Distritos de Reparto */}
-            <TouchableOpacity
-              style={styles.actionRowBtn}
-              onPress={handleOpenDistrictsModal}
-              activeOpacity={0.7}
-            >
-              <View style={[styles.actionRowIcon, { backgroundColor: '#ECFDF5' }]}>
-                <Ionicons name="map" size={18} color="#059669" />
-              </View>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.actionRowTitle}>Zonas y Distritos de Reparto</Text>
-                <Text style={styles.actionRowSub}>
-                  {districts.length} zonas autorizadas en Tacna (Configurar)
-                </Text>
-              </View>
-              <Ionicons name="chevron-forward" size={18} color={COLORS.textMuted} />
-            </TouchableOpacity>
-
-            {/* Vista previa de Distritos */}
-            <View style={styles.districtChipsRow}>
-              {districts.slice(0, 4).map((d) => (
-                <View key={d} style={styles.districtChipBadge}>
-                  <Text style={styles.districtChipBadgeText} numberOfLines={1}>
-                    📍 {d}
-                  </Text>
-                </View>
-              ))}
-              {districts.length > 4 && (
-                <TouchableOpacity
-                  style={[styles.districtChipBadge, { backgroundColor: '#E2E8F0' }]}
-                  onPress={handleOpenDistrictsModal}
-                  activeOpacity={0.7}
-                >
-                  <Text style={[styles.districtChipBadgeText, { color: COLORS.textSecondary }]}>
-                    +{districts.length - 4} más
-                  </Text>
-                </TouchableOpacity>
-              )}
-            </View>
-          </View>
-        )}
-
-        {/* SEGURIDAD: CAMBIAR CONTRASEÑA */}
+        {/* Bloque unificado de Cuenta y Preferencias (todos los roles) */}
         <View style={styles.card}>
-          <Text style={styles.cardHeaderTitle}>Seguridad de la Cuenta</Text>
+          <Text style={styles.cardHeaderTitle}>Cuenta y preferencias</Text>
+
+          {isFirebaseEnabled && !emailVerified && (
+            <View
+              style={{
+                backgroundColor: '#FFFBEB',
+                borderWidth: 1,
+                borderColor: '#FDE68A',
+                borderRadius: RADIUS.md,
+                padding: 10,
+                marginBottom: 10,
+              }}
+            >
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 4 }}>
+                <Ionicons name="mail-unread-outline" size={16} color="#B45309" />
+                <Text style={{ fontSize: 12.5, fontWeight: '800', color: '#92400E', flex: 1 }}>
+                  Confirma tu correo electrónico
+                </Text>
+              </View>
+              <Text style={{ fontSize: 11.5, color: '#B45309', marginBottom: 8 }}>
+                Abre el enlace que enviamos a tu bandeja. Se validará automáticamente al volver.
+              </Text>
+              <TouchableOpacity
+                style={{
+                  alignSelf: 'flex-start',
+                  backgroundColor: resendCooldownSec > 0 ? '#FDE68A' : '#D97706',
+                  paddingHorizontal: 11,
+                  paddingVertical: 6,
+                  borderRadius: RADIUS.sm,
+                }}
+                disabled={resendCooldownSec > 0}
+                onPress={async () => {
+                  const res = await resendVerificationEmail();
+                  if (res.success) {
+                    setHasSentVerificationOnce(true);
+                    setResendCooldownSec(60);
+                  }
+                  Alert.alert(
+                    res.success ? 'Enlace enviado' : 'Aviso',
+                    res.success
+                      ? 'Revisa tu correo. Al abrir el enlace y volver aquí, se confirmará automáticamente.'
+                      : res.error || 'No se pudo enviar el enlace.'
+                  );
+                }}
+              >
+                <Text
+                  style={{
+                    color: resendCooldownSec > 0 ? '#92400E' : '#FFFFFF',
+                    fontSize: 11.5,
+                    fontWeight: '700',
+                  }}
+                >
+                  {resendCooldownSec > 0
+                    ? `Reenviar en ${resendCooldownSec}s`
+                    : hasSentVerificationOnce
+                    ? 'Reenviar correo'
+                    : 'Verificar correo'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          )}
+
+          <SyncStatusBar
+            isOnline={isOnline}
+            isSyncing={isSyncing}
+            pendingCount={pendingSyncCount}
+            lastSyncAt={lastSyncAt}
+            lastSyncError={lastSyncError}
+            isCloudConfigured={isCloudConfigured}
+            onSyncPress={() => syncNow(true)}
+            hideWhenSynced={isClient}
+          />
+
+          <TouchableOpacity
+            style={styles.actionRowBtn}
+            onPress={handleReplayOnboarding}
+            activeOpacity={0.7}
+          >
+            <View style={[styles.actionRowIcon, { backgroundColor: '#FEF3C7' }]}>
+              <Ionicons name="compass-outline" size={18} color="#D97706" />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.actionRowTitle}>Guía interactiva</Text>
+              <Text style={styles.actionRowSub}>Ver recorrido paso a paso</Text>
+            </View>
+            <Ionicons name="chevron-forward" size={18} color={COLORS.textMuted} />
+          </TouchableOpacity>
+
+          <View style={styles.infoDivider} />
 
           <TouchableOpacity
             style={styles.actionRowBtn}
@@ -709,14 +804,14 @@ export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
               <Ionicons name="key-outline" size={18} color={COLORS.primary} />
             </View>
             <View style={{ flex: 1 }}>
-              <Text style={styles.actionRowTitle}>Cambiar Contraseña / PIN</Text>
-              <Text style={styles.actionRowSub}>Actualizar clave de acceso seguro</Text>
+              <Text style={styles.actionRowTitle}>Cambiar contraseña</Text>
+              <Text style={styles.actionRowSub}>Actualizar clave de acceso</Text>
             </View>
             <Ionicons name="chevron-forward" size={18} color={COLORS.textMuted} />
           </TouchableOpacity>
         </View>
 
-        {/* BOTÓN DE CIERRE DE SESIÓN SEGURO */}
+        {/* CIERRE DE SESIÓN */}
         <TouchableOpacity
           style={styles.logoutButton}
           onPress={() => {
@@ -726,7 +821,7 @@ export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
           activeOpacity={0.85}
         >
           <Ionicons name="log-out-outline" size={20} color="#DC2626" />
-          <Text style={styles.logoutButtonText}>Cerrar Sesión Segura</Text>
+          <Text style={styles.logoutButtonText}>Cerrar sesión</Text>
         </TouchableOpacity>
       </ScrollView>
 
@@ -756,31 +851,31 @@ export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
             </View>
 
             <ScrollView showsVerticalScrollIndicator={false} style={{ maxHeight: 420 }}>
-              <Text style={styles.inputLabel}>Nombre o Razón Social</Text>
+              <Text style={styles.inputLabel}>Nombre o negocio</Text>
               <TextInput
                 style={styles.textInput}
                 value={editName}
                 onChangeText={setEditName}
-                placeholder="Ingresa tu nombre completo"
+                placeholder="Tu nombre"
                 placeholderTextColor={COLORS.textMuted}
               />
 
-              <Text style={styles.inputLabel}>Teléfono / Celular de Contacto</Text>
+              <Text style={styles.inputLabel}>Celular</Text>
               <TextInput
                 style={styles.textInput}
                 value={editPhone}
                 onChangeText={setEditPhone}
-                placeholder="Ej. 987111222"
+                placeholder="987111222"
                 placeholderTextColor={COLORS.textMuted}
                 keyboardType="phone-pad"
               />
 
-              <Text style={styles.inputLabel}>Correo Electrónico</Text>
+              <Text style={styles.inputLabel}>Correo</Text>
               <TextInput
                 style={styles.textInput}
                 value={editEmail}
                 onChangeText={setEditEmail}
-                placeholder="Ej. usuario@correo.com"
+                placeholder="usuario@correo.com"
                 placeholderTextColor={COLORS.textMuted}
                 keyboardType="email-address"
                 autoCapitalize="none"
@@ -788,21 +883,21 @@ export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
 
               {isDistributor && (
                 <>
-                  <Text style={styles.inputLabel}>Vehículo Asignado y Placa</Text>
+                  <Text style={styles.inputLabel}>Vehículo y placa</Text>
                   <TextInput
                     style={styles.textInput}
                     value={editVehicleInfo}
                     onChangeText={setEditVehicleInfo}
-                    placeholder="Ej. Camión 02 (Placa BZ-492)"
+                    placeholder="Camión 02 (BZ-492)"
                     placeholderTextColor={COLORS.textMuted}
                   />
 
-                  <Text style={styles.inputLabel}>Código de Distribuidor</Text>
+                  <Text style={styles.inputLabel}>Código</Text>
                   <TextInput
                     style={styles.textInput}
                     value={editDriverCode}
                     onChangeText={setEditDriverCode}
-                    placeholder="Ej. DIST-01"
+                    placeholder="DIST-01"
                     placeholderTextColor={COLORS.textMuted}
                   />
                 </>
@@ -810,21 +905,21 @@ export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
 
               {isClient && (
                 <>
-                  <Text style={styles.inputLabel}>Dirección de Entrega</Text>
+                  <Text style={styles.inputLabel}>Dirección</Text>
                   <TextInput
                     style={styles.textInput}
                     value={editAddress}
                     onChangeText={setEditAddress}
-                    placeholder="Ej. Av. Bolognesi 845"
+                    placeholder="Av. Bolognesi 845"
                     placeholderTextColor={COLORS.textMuted}
                   />
 
-                  <Text style={styles.inputLabel}>Referencia de Llegada</Text>
+                  <Text style={styles.inputLabel}>Referencia</Text>
                   <TextInput
                     style={styles.textInput}
                     value={editReference}
                     onChangeText={setEditReference}
-                    placeholder="Ej. Frente al mercado, portón negro"
+                    placeholder="Frente al mercado, portón negro"
                     placeholderTextColor={COLORS.textMuted}
                   />
                 </>
@@ -864,21 +959,20 @@ export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
           <View style={styles.modalCard}>
             <View style={styles.modalHeaderRow}>
               <View>
-                <Text style={styles.modalTitle}>Cambiar Contraseña</Text>
-                <Text style={styles.modalSubtitle}>Clave de acceso seguro al sistema</Text>
+                <Text style={styles.modalTitle}>Cambiar contraseña</Text>
               </View>
               <TouchableOpacity onPress={() => setIsPasswordModalVisible(false)}>
                 <Ionicons name="close-circle" size={24} color={COLORS.textMuted} />
               </TouchableOpacity>
             </View>
 
-            <Text style={styles.inputLabel}>Contraseña Actual</Text>
+            <Text style={styles.inputLabel}>Contraseña actual</Text>
             <View style={styles.passwordInputWrapper}>
               <TextInput
                 style={styles.passwordInput}
                 value={currentPass}
                 onChangeText={setCurrentPass}
-                placeholder="Ingresa tu contraseña actual"
+                placeholder="Tu contraseña actual"
                 placeholderTextColor={COLORS.textMuted}
                 secureTextEntry={!showCurrentPass}
                 autoCapitalize="none"
@@ -902,10 +996,11 @@ export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
                 style={styles.passwordInput}
                 value={newPass}
                 onChangeText={setNewPass}
-                placeholder="Mínimo 6 caracteres"
+                placeholder="Mínimo 8 caracteres (letras y números)"
                 placeholderTextColor={COLORS.textMuted}
                 secureTextEntry={!showNewPass}
                 autoCapitalize="none"
+                maxLength={64}
               />
               <TouchableOpacity
                 style={styles.passwordEyeBtn}
@@ -919,6 +1014,30 @@ export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
                 />
               </TouchableOpacity>
             </View>
+            {newPass.length > 0 && (() => {
+              const strength = evaluatePasswordStrength(newPass);
+              return (
+                <View style={{ marginTop: 6, marginBottom: 4 }}>
+                  <View style={{ flexDirection: 'row', gap: 5, marginBottom: 4 }}>
+                    {[1, 2, 3].map((level) => (
+                      <View
+                        key={level}
+                        style={{
+                          flex: 1,
+                          height: 4,
+                          borderRadius: 2,
+                          backgroundColor: strength.score >= level ? strength.color : '#E2E8F0',
+                        }}
+                      />
+                    ))}
+                  </View>
+                  <Text style={{ fontSize: 11, fontWeight: '700', color: strength.color }}>
+                    Seguridad: {strength.label}
+                    {strength.hint ? ` · ${strength.hint}` : ''}
+                  </Text>
+                </View>
+              );
+            })()}
 
             <Text style={styles.inputLabel}>Confirmar Nueva Contraseña</Text>
             <View style={styles.passwordInputWrapper}>
@@ -926,10 +1045,11 @@ export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
                 style={styles.passwordInput}
                 value={confirmPass}
                 onChangeText={setConfirmPass}
-                placeholder="Mínimo 6 caracteres"
+                placeholder="Repite tu nueva contraseña"
                 placeholderTextColor={COLORS.textMuted}
                 secureTextEntry={!showConfirmPass}
                 autoCapitalize="none"
+                maxLength={64}
               />
               <TouchableOpacity
                 style={styles.passwordEyeBtn}
@@ -963,129 +1083,23 @@ export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
         </KeyboardAvoidingView>
       </Modal>
 
-      {/* MODAL: GESTIÓN DE ZONAS Y DISTRITOS DE TACNA (ADMIN) */}
-      <Modal
+      {/* Modal modular de gestión de zonas y distritos de Tacna (Admin) */}
+      <DistrictManagerModal
         visible={isDistrictModalVisible}
-        animationType="slide"
-        transparent={true}
-        onRequestClose={() => setIsDistrictModalVisible(false)}
-      >
-        <KeyboardAvoidingView
-          style={styles.modalBackdrop}
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-        >
-          <View style={styles.modalCardLarge}>
-            <View style={styles.modalHeaderRow}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                <View style={[styles.actionRowIcon, { backgroundColor: '#ECFDF5', width: 32, height: 32 }]}>
-                  <Ionicons name="map" size={16} color="#059669" />
-                </View>
-                <View>
-                  <Text style={styles.modalTitle}>Distritos de Cobertura</Text>
-                  <Text style={styles.modalSubtitle}>Tacna y Zonas Autorizadas</Text>
-                </View>
-              </View>
-              <TouchableOpacity onPress={() => setIsDistrictModalVisible(false)}>
-                <Ionicons name="close-circle" size={24} color={COLORS.textMuted} />
-              </TouchableOpacity>
-            </View>
-
-            {/* Barra para agregar nuevo distrito */}
-            <View style={styles.addDistrictInputRow}>
-              <TextInput
-                style={styles.addDistrictTextInput}
-                placeholder="Nuevo distrito (Ej. Sama, Ite...)"
-                placeholderTextColor={COLORS.textMuted}
-                value={newDistrictInput}
-                onChangeText={setNewDistrictInput}
-              />
-              <TouchableOpacity
-                style={styles.addDistrictActionBtn}
-                onPress={handleAddDistrictAction}
-                activeOpacity={0.8}
-              >
-                <Ionicons name="add" size={22} color="#FFFFFF" />
-              </TouchableOpacity>
-            </View>
-
-            {/* Lista con CRUD de Distritos */}
-            <ScrollView style={{ maxHeight: 280 }} showsVerticalScrollIndicator={false}>
-              {districts.map((dist, idx) => {
-                const isEditingThis = editingDistrictOldName === dist;
-                return (
-                  <View key={dist + idx} style={styles.districtItemCard}>
-                    {isEditingThis ? (
-                      <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                        <TextInput
-                          style={styles.editDistrictTextInput}
-                          value={editingDistrictNewInput}
-                          onChangeText={setEditingDistrictNewInput}
-                          autoFocus={true}
-                        />
-                        <TouchableOpacity
-                          style={styles.saveEditDistrictBtn}
-                          onPress={handleSaveEditDistrict}
-                        >
-                          <Ionicons name="checkmark" size={16} color="#FFFFFF" />
-                        </TouchableOpacity>
-                        <TouchableOpacity
-                          style={styles.cancelEditDistrictBtn}
-                          onPress={() => setEditingDistrictOldName(null)}
-                        >
-                          <Ionicons name="close" size={16} color="#64748B" />
-                        </TouchableOpacity>
-                      </View>
-                    ) : (
-                      <>
-                        <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                          <Ionicons name="location" size={15} color={COLORS.primary} />
-                          <Text style={styles.districtItemText}>{dist}</Text>
-                        </View>
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                          <TouchableOpacity
-                            style={styles.districtActionIconBtn}
-                            onPress={() => handleStartEditDistrict(dist)}
-                            activeOpacity={0.7}
-                          >
-                            <Ionicons name="pencil" size={14} color={COLORS.primary} />
-                          </TouchableOpacity>
-                          <TouchableOpacity
-                            style={[styles.districtActionIconBtn, { backgroundColor: '#FEF2F2' }]}
-                            onPress={() => handleDeleteDistrictAction(dist)}
-                            activeOpacity={0.7}
-                          >
-                            <Ionicons name="trash-outline" size={14} color={COLORS.danger} />
-                          </TouchableOpacity>
-                        </View>
-                      </>
-                    )}
-                  </View>
-                );
-              })}
-            </ScrollView>
-
-            {/* Acciones Inferiores del Modal de Distritos */}
-            <View style={styles.districtsModalBottomRow}>
-              <TouchableOpacity
-                style={styles.resetDistrictsBtn}
-                onPress={handleResetDistrictsAction}
-                activeOpacity={0.7}
-              >
-                <Ionicons name="refresh-outline" size={14} color="#64748B" />
-                <Text style={styles.resetDistrictsBtnText}>Restablecer Tacna</Text>
-              </TouchableOpacity>
-
-              <TouchableOpacity
-                style={styles.closeDistrictsModalBtn}
-                onPress={() => setIsDistrictModalVisible(false)}
-                activeOpacity={0.85}
-              >
-                <Text style={styles.closeDistrictsModalBtnText}>Listo</Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-        </KeyboardAvoidingView>
-      </Modal>
+        districts={districts}
+        newDistrictInput={newDistrictInput}
+        editingDistrictOldName={editingDistrictOldName}
+        editingDistrictNewInput={editingDistrictNewInput}
+        onChangeNewDistrict={setNewDistrictInput}
+        onChangeEditingDistrict={setEditingDistrictNewInput}
+        onAddDistrict={handleAddDistrictAction}
+        onStartEdit={handleStartEditDistrict}
+        onSaveEdit={handleSaveEditDistrict}
+        onCancelEdit={() => setEditingDistrictOldName(null)}
+        onDeleteDistrict={handleDeleteDistrictAction}
+        onResetDefault={handleResetDistrictsAction}
+        onClose={() => setIsDistrictModalVisible(false)}
+      />
 
       {/* MODAL: CONFIRMACIÓN DE CIERRE DE SESIÓN */}
       <Modal
@@ -1099,9 +1113,12 @@ export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
             <View style={styles.logoutModalIconBox}>
               <Ionicons name="log-out-outline" size={32} color={COLORS.danger} />
             </View>
-            <Text style={styles.logoutModalTitle}>¿Cerrar Sesión?</Text>
+            <Text style={styles.logoutModalTitle}>¿Cerrar sesión?</Text>
             <Text style={styles.logoutModalDesc}>
-              Saldrás de la cuenta de {user?.name || 'usuario'}. Para volver a acceder deberás ingresar tus credenciales.
+              Saldrás de la cuenta de {user?.name || 'usuario'}.
+              {pendingSyncCount > 0
+                ? `\n\nAtención: tienes ${pendingSyncCount} ${pendingSyncCount === 1 ? 'pedido pendiente' : 'pedidos pendientes'} por subir. Permanecerán guardados en este equipo hasta que te reconectes.`
+                : ''}
             </Text>
 
             <View style={styles.modalActionsRow}>

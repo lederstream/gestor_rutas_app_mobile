@@ -390,14 +390,14 @@ export const LocationPickerModal: React.FC<LocationPickerModalProps> = ({
               html: leafletPickerHtml,
               baseUrl: 'https://arcgisonline.com',
             }}
-            originWhitelist={['*']}
+            originWhitelist={['https://*', 'about:blank']}
             userAgent="GestorRutasMobile/1.0 (Linux; Android)"
             style={styles.map}
             javaScriptEnabled={true}
             domStorageEnabled={true}
-            allowFileAccess={true}
+            allowFileAccess={false}
             scalesPageToFit={true}
-            mixedContentMode="always"
+            mixedContentMode="never"
             onMessage={handleWebViewMessage}
             startInLoadingState={true}
             renderLoading={() => (

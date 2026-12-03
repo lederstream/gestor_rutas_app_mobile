@@ -254,7 +254,7 @@ export const CustomerFormScreen: React.FC<Props> = ({ route, navigation }) => {
                   customerType === 'B2B' && styles.typeOptionTextActiveB2B,
                 ]}
               >
-                Negocio (B2B)
+                Negocio
               </Text>
             </TouchableOpacity>
 
@@ -280,15 +280,15 @@ export const CustomerFormScreen: React.FC<Props> = ({ route, navigation }) => {
                   customerType === 'B2C' && styles.typeOptionTextActiveB2C,
                 ]}
               >
-                Hogar (B2C)
+                Hogar
               </Text>
             </TouchableOpacity>
           </View>
         </View>
 
         <CustomInput
-          label="Nombre o Negocio *"
-          placeholder="Ej. Bodega Santa Rosa / María García"
+          label="Nombre o negocio *"
+          placeholder="Bodega Santa Rosa o María García"
           value={name}
           onChangeText={setName}
           error={errors.name}
@@ -296,8 +296,8 @@ export const CustomerFormScreen: React.FC<Props> = ({ route, navigation }) => {
         />
 
         <CustomInput
-          label="Teléfono / Celular / WhatsApp *"
-          placeholder="Ej. 987654321"
+          label="Celular *"
+          placeholder="987654321"
           value={phone}
           onChangeText={setPhone}
           keyboardType="phone-pad"
@@ -308,12 +308,12 @@ export const CustomerFormScreen: React.FC<Props> = ({ route, navigation }) => {
         {/* Sección de Ubicación */}
         <View style={[styles.sectionHeader, { marginTop: 16 }]}>
           <Ionicons name="location-outline" size={24} color={COLORS.primary} />
-          <Text style={styles.sectionTitle}>Dirección y Entrega</Text>
+          <Text style={styles.sectionTitle}>Dirección</Text>
         </View>
 
         <CustomInput
-          label="Distrito, Ciudad o Zona *"
-          placeholder="Ej. Tacna, Pocollay, Gregorio Albarracín, etc."
+          label="Distrito *"
+          placeholder="Tacna, Pocollay..."
           value={district}
           onChangeText={setDistrict}
           error={errors.district}
@@ -322,7 +322,7 @@ export const CustomerFormScreen: React.FC<Props> = ({ route, navigation }) => {
 
         {/* Chips de Distritos Rápidos */}
         <View style={styles.chipsContainer}>
-          <Text style={styles.chipsLabel}>Sugerencias rápidas:</Text>
+          <Text style={styles.chipsLabel}>Distritos rápidos:</Text>
           <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.chipsScroll}>
             {districtsList.map((dist) => (
               <TouchableOpacity
@@ -347,8 +347,8 @@ export const CustomerFormScreen: React.FC<Props> = ({ route, navigation }) => {
         </View>
 
         <CustomInput
-          label="Dirección de Entrega *"
-          placeholder="Ej. Av. Primavera 1234, Dpto 401"
+          label="Dirección *"
+          placeholder="Av. Primavera 1234"
           value={deliveryAddress}
           onChangeText={setDeliveryAddress}
           error={errors.deliveryAddress}
@@ -356,16 +356,16 @@ export const CustomerFormScreen: React.FC<Props> = ({ route, navigation }) => {
         />
 
         <CustomInput
-          label="Referencia de Ubicación"
-          placeholder="Ej. Frente al colegio, reja blanca, timbre 2"
+          label="Referencia"
+          placeholder="Frente al colegio, reja blanca"
           value={addressReference}
           onChangeText={setAddressReference}
           icon="information-circle-outline"
         />
 
         <CustomInput
-          label="Indicaciones Especiales / Notas"
-          placeholder="Ej. Atiende por las mañanas, pedir firma de recepción"
+          label="Notas"
+          placeholder="Horarios o indicaciones de entrega"
           value={notes}
           onChangeText={setNotes}
           multiline

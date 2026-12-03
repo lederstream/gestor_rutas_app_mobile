@@ -8,6 +8,7 @@ import {
   Pressable,
   Platform,
   KeyboardTypeOptions,
+  ReturnKeyTypeOptions,
   StyleProp,
   ViewStyle,
 } from 'react-native';
@@ -31,6 +32,9 @@ export interface CustomInputProps {
   containerStyle?: StyleProp<ViewStyle>;
   maxLength?: number;
   secureTextEntry?: boolean;
+  autoCapitalize?: 'none' | 'sentences' | 'words' | 'characters';
+  returnKeyType?: ReturnKeyTypeOptions;
+  onSubmitEditing?: () => void;
 }
 
 export const CustomInput: React.FC<CustomInputProps> = ({
@@ -50,6 +54,9 @@ export const CustomInput: React.FC<CustomInputProps> = ({
   containerStyle,
   maxLength,
   secureTextEntry = false,
+  autoCapitalize,
+  returnKeyType,
+  onSubmitEditing,
 }) => {
   const [isFocused, setIsFocused] = useState(false);
   const [isPasswordVisible, setIsPasswordVisible] = useState(false);
@@ -114,6 +121,9 @@ export const CustomInput: React.FC<CustomInputProps> = ({
           onBlur={() => setIsFocused(false)}
           textAlignVertical={multiline ? 'top' : 'center'}
           secureTextEntry={secureTextEntry ? !isPasswordVisible : false}
+          autoCapitalize={autoCapitalize}
+          returnKeyType={returnKeyType}
+          onSubmitEditing={onSubmitEditing}
         />
 
         {secureTextEntry ? (

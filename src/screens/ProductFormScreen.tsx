@@ -51,6 +51,8 @@ export const ProductFormScreen: React.FC<Props> = ({ route, navigation }) => {
   const [name, setName] = useState('');
   const [price, setPrice] = useState('');
   const [unit, setUnit] = useState('Unidad');
+  const [weightKg, setWeightKg] = useState('');
+  const [isReturnable, setIsReturnable] = useState(false);
   const [category, setCategory] = useState<ProductCategory>('GENERAL');
   const [code, setCode] = useState('');
   const [description, setDescription] = useState('');
@@ -64,6 +66,8 @@ export const ProductFormScreen: React.FC<Props> = ({ route, navigation }) => {
         setName(existing.name);
         setPrice(existing.price.toString());
         setUnit(existing.unit);
+        setWeightKg(existing.weightKg ? String(existing.weightKg) : '');
+        setIsReturnable(Boolean(existing.isReturnable));
         setCategory(existing.category);
         setCode(existing.code || '');
         setDescription(existing.description || '');
@@ -98,6 +102,8 @@ export const ProductFormScreen: React.FC<Props> = ({ route, navigation }) => {
     }
 
     const numericPrice = parseFloat(price);
+    const parsedWeight = parseFloat(weightKg);
+    const validWeightKg = !isNaN(parsedWeight) && parsedWeight > 0 ? parsedWeight : undefined;
 
     if (isEditing && productId) {
       const existing = getProductById(productId);
@@ -107,6 +113,8 @@ export const ProductFormScreen: React.FC<Props> = ({ route, navigation }) => {
           name: name.trim(),
           price: numericPrice,
           unit: unit.trim(),
+          weightKg: validWeightKg,
+          isReturnable,
           category,
           code: code.trim() || undefined,
           description: description.trim() || undefined,
@@ -120,6 +128,8 @@ export const ProductFormScreen: React.FC<Props> = ({ route, navigation }) => {
         name: name.trim(),
         price: numericPrice,
         unit: unit.trim(),
+        weightKg: validWeightKg,
+        isReturnable,
         category,
         code: code.trim() || undefined,
         description: description.trim() || undefined,
@@ -146,8 +156,8 @@ export const ProductFormScreen: React.FC<Props> = ({ route, navigation }) => {
         showsVerticalScrollIndicator={false}
       >
         <CustomInput
-          label="Nombre del Producto o Servicio *"
-          placeholder="Ej. Bidón de Agua Purificada 20L"
+          label="Nombre *"
+          placeholder="Bidón de agua 20L"
           value={name}
           onChangeText={setName}
           error={errors.name}
@@ -157,8 +167,8 @@ export const ProductFormScreen: React.FC<Props> = ({ route, navigation }) => {
         <View style={styles.twoColumnRow}>
           <View style={styles.flexOne}>
             <CustomInput
-              label="Precio Unitario (S/) *"
-              placeholder="Ej. 16.00"
+              label="Precio (S/) *"
+              placeholder="16.00"
               value={price}
               onChangeText={setPrice}
               keyboardType="decimal-pad"
@@ -169,8 +179,8 @@ export const ProductFormScreen: React.FC<Props> = ({ route, navigation }) => {
 
           <View style={styles.flexOne}>
             <CustomInput
-              label="Código SKU (Opcional)"
-              placeholder="Ej. AGU-20L"
+              label="Código"
+              placeholder="AGU-20L"
               value={code}
               onChangeText={(text) => setCode(text.toUpperCase())}
               icon="barcode-outline"
@@ -178,18 +188,58 @@ export const ProductFormScreen: React.FC<Props> = ({ route, navigation }) => {
           </View>
         </View>
 
-        {/* Unidad de Medida */}
-        <CustomInput
-          label="Unidad de Medida / Presentación *"
-          placeholder="Ej. Bidón 20L, Caja, Kg, Unidad"
-          value={unit}
-          onChangeText={setUnit}
-          error={errors.unit}
-          icon="scale-outline"
-        />
+        {/* Presentación y Peso físico */}
+        <View style={styles.twoColumnRow}>
+          <View style={styles.flexOne}>
+            <CustomInput
+              label="Presentación *"
+              placeholder="Bidón 20L, Caja"
+              value={unit}
+              onChangeText={setUnit}
+              error={errors.unit}
+              icon="scale-outline"
+            />
+          </View>
+          <View style={styles.flexOne}>
+            <CustomInput
+              label="Peso aprox. (kg)"
+              placeholder="20.5"
+              value={weightKg}
+              onChangeText={setWeightKg}
+              keyboardType="decimal-pad"
+              icon="barbell-outline"
+            />
+          </View>
+        </View>
+
+        <TouchableOpacity
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 8,
+            marginBottom: 12,
+            backgroundColor: isReturnable ? '#ECFDF5' : '#F8FAFC',
+            borderWidth: 1,
+            borderColor: isReturnable ? '#A7F3D0' : '#E2E8F0',
+            borderRadius: 10,
+            paddingHorizontal: 12,
+            paddingVertical: 10,
+          }}
+          onPress={() => setIsReturnable((prev) => !prev)}
+          activeOpacity={0.8}
+        >
+          <Ionicons
+            name={isReturnable ? 'checkbox' : 'square-outline'}
+            size={20}
+            color={isReturnable ? '#059669' : COLORS.textMuted}
+          />
+          <Text style={{ fontSize: 13, fontWeight: '600', color: COLORS.textPrimary }}>
+            Envase retornable (bidón o balón con canje)
+          </Text>
+        </TouchableOpacity>
 
         <View style={styles.chipsContainer}>
-          <Text style={styles.chipsLabel}>Unidades frecuentes:</Text>
+          <Text style={styles.chipsLabel}>Frecuentes:</Text>
           <ScrollView horizontal showsHorizontalScrollIndicator={false}>
             {PRESET_UNITS.map((u) => (
               <TouchableOpacity
@@ -205,8 +255,8 @@ export const ProductFormScreen: React.FC<Props> = ({ route, navigation }) => {
           </ScrollView>
         </View>
 
-        {/* Categoría Logística */}
-        <Text style={styles.categoryTitle}>Categoría Logística</Text>
+        {/* Rubro */}
+        <Text style={styles.categoryTitle}>Rubro</Text>
         <View style={styles.categoriesGrid}>
           {PRESET_CATEGORIES.map((cat) => {
             const isSelected = category === cat.key;
@@ -236,8 +286,8 @@ export const ProductFormScreen: React.FC<Props> = ({ route, navigation }) => {
 
         {/* Descripción */}
         <CustomInput
-          label="Descripción o Detalles (Opcional)"
-          placeholder="Ej. Marca, especificaciones, recomendaciones de traslado..."
+          label="Descripción"
+          placeholder="Detalles opcionales del producto"
           value={description}
           onChangeText={setDescription}
           multiline

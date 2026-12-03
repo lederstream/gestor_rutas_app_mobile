@@ -9,6 +9,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { COLORS } from '../../utils/constants';
+import { TourAnchor } from '../../presentation/components/TourAnchor';
 
 export interface HeaderProps {
   title: string;
@@ -17,6 +18,7 @@ export interface HeaderProps {
   onBackPress?: () => void;
   rightActionIcon?: keyof typeof Ionicons.glyphMap;
   onRightActionPress?: () => void;
+  rightActionTourId?: string;
   rightBadgeText?: string;
   style?: StyleProp<ViewStyle>;
 }
@@ -28,9 +30,25 @@ export const Header: React.FC<HeaderProps> = ({
   onBackPress,
   rightActionIcon,
   onRightActionPress,
+  rightActionTourId,
   rightBadgeText,
   style,
 }) => {
+  const rightButton = rightActionIcon ? (
+    <TouchableOpacity
+      style={styles.rightButton}
+      onPress={onRightActionPress}
+      activeOpacity={0.7}
+    >
+      <Ionicons name={rightActionIcon} size={22} color={COLORS.textPrimary} />
+      {rightBadgeText && (
+        <View style={styles.badge}>
+          <Text style={styles.badgeText}>{rightBadgeText}</Text>
+        </View>
+      )}
+    </TouchableOpacity>
+  ) : null;
+
   return (
     <View style={[styles.container, style]}>
       <View style={styles.leftContainer}>
@@ -56,24 +74,12 @@ export const Header: React.FC<HeaderProps> = ({
         </View>
       </View>
 
-      {rightActionIcon && (
-        <TouchableOpacity
-          style={styles.rightButton}
-          onPress={onRightActionPress}
-          activeOpacity={0.7}
-        >
-          <Ionicons
-            name={rightActionIcon}
-            size={22}
-            color={COLORS.textPrimary}
-          />
-          {rightBadgeText && (
-            <View style={styles.badge}>
-              <Text style={styles.badgeText}>{rightBadgeText}</Text>
-            </View>
-          )}
-        </TouchableOpacity>
-      )}
+      {rightButton &&
+        (rightActionTourId ? (
+          <TourAnchor id={rightActionTourId}>{rightButton}</TourAnchor>
+        ) : (
+          rightButton
+        ))}
     </View>
   );
 };

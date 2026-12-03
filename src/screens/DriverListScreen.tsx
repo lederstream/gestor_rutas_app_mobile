@@ -20,18 +20,26 @@ import { Ionicons } from '@expo/vector-icons';
 import { RootStackParamList } from '../navigation/RootNavigator';
 import { useAuth } from '../context/AuthContext';
 import { useOrders } from '../context/OrderContext';
-import { UserAccount } from '../models/User';
+import { useProducts } from '../context/ProductContext';
+import { UserAccount, VehicleAvailabilityStatus } from '../models/User';
 import { ProductCategory } from '../models/Order';
+import {
+  calculateActiveTruckPayloadKg,
+  getActiveOrdersForDriver,
+  getDriverAllowedCategories,
+} from '../domain/services/dispatchEngine';
 import { COLORS, RADIUS, SPACING, TOUCH_TARGET } from '../utils/constants';
 import { Header } from '../components/common/Header';
 import { FloatingBottomDock } from '../components/common/FloatingBottomDock';
 import { hapticImpact, hapticSelection } from '../utils/haptics';
+import { buildTelUrl, buildWhatsAppUrl } from '../utils/security';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'DriverListScreen'>;
 
 export const DriverListScreen: React.FC<Props> = ({ navigation }) => {
   const { accounts, registerUser, updateAccount, deleteAccount } = useAuth();
   const { orders } = useOrders();
+  const { products } = useProducts();
 
   // Estados de Búsqueda y Filtro por Rubro
   const [searchQuery, setSearchQuery] = useState('');
@@ -44,11 +52,14 @@ export const DriverListScreen: React.FC<Props> = ({ navigation }) => {
   // Campos del formulario
   const [formName, setFormName] = useState('');
   const [formPhone, setFormPhone] = useState('');
+  const [formEmail, setFormEmail] = useState('');
   const [formVehicle, setFormVehicle] = useState('');
   const [formCode, setFormCode] = useState('');
   const [formCategory, setFormCategory] = useState<ProductCategory>('WATER');
+  const [formAllowedCategories, setFormAllowedCategories] = useState<ProductCategory[]>(['WATER']);
+  const [formMaxWeightKg, setFormMaxWeightKg] = useState('800');
+  const [formAvailability, setFormAvailability] = useState<VehicleAvailabilityStatus>('AVAILABLE');
   const [formUsername, setFormUsername] = useState('');
-  const [formPassword, setFormPassword] = useState('123');
 
   // Obtener lista reactiva de distribuidores
   const allDrivers = useMemo(() => {
@@ -90,11 +101,14 @@ export const DriverListScreen: React.FC<Props> = ({ navigation }) => {
     setEditingDriver(null);
     setFormName('');
     setFormPhone('');
+    setFormEmail('');
     setFormVehicle('');
     setFormCode(`DIST-0${allDrivers.length + 1}`);
     setFormCategory('WATER');
+    setFormAllowedCategories(['WATER']);
+    setFormMaxWeightKg('800');
+    setFormAvailability('AVAILABLE');
     setFormUsername(`dist_${Date.now().toString().slice(-4)}`);
-    setFormPassword('123');
     setIsModalOpen(true);
   };
 
@@ -104,12 +118,38 @@ export const DriverListScreen: React.FC<Props> = ({ navigation }) => {
     setEditingDriver(driver);
     setFormName(driver.name);
     setFormPhone(driver.phone);
+    setFormEmail(driver.email || '');
     setFormVehicle(driver.vehicleInfo || '');
     setFormCode(driver.driverCode || '');
-    setFormCategory(driver.specialtyCategory || 'WATER');
+    const allowed = getDriverAllowedCategories(driver);
+    setFormCategory(driver.specialtyCategory || allowed[0] || 'WATER');
+    setFormAllowedCategories(allowed);
+    setFormMaxWeightKg(String(driver.maxWeightKg || 800));
+    setFormAvailability(driver.availabilityStatus || 'AVAILABLE');
     setFormUsername(driver.username);
-    setFormPassword(driver.password || '123');
     setIsModalOpen(true);
+  };
+
+  const handleToggleAllowedCategory = (cat: ProductCategory) => {
+    hapticSelection();
+    // Regla de seguridad Osinergmin: Gas GLP siempre viaja en unidad exclusiva
+    if (cat === 'GAS') {
+      setFormAllowedCategories(['GAS']);
+      setFormCategory('GAS');
+      return;
+    }
+    setFormAllowedCategories((prev) => {
+      const withoutGas = prev.filter((c) => c !== 'GAS');
+      if (withoutGas.includes(cat)) {
+        const next = withoutGas.filter((c) => c !== cat);
+        const safeNext = next.length > 0 ? next : [cat];
+        setFormCategory(safeNext[0]);
+        return safeNext;
+      }
+      const next = [...withoutGas, cat];
+      setFormCategory(next[0]);
+      return next;
+    });
   };
 
   // Guardar Conductor (Create or Update)
@@ -130,36 +170,49 @@ export const DriverListScreen: React.FC<Props> = ({ navigation }) => {
       CLEANING: 'Distribuidor de Productos de Limpieza',
     };
 
+    const parsedWeight = Math.max(100, parseInt(formMaxWeightKg, 10) || 800);
+    const finalAllowed =
+      formAllowedCategories.length > 0 ? formAllowedCategories : [formCategory];
+    const primaryCat = finalAllowed[0];
+
     if (editingDriver) {
-      // Actualizar chofer existente
       const updated: UserAccount = {
         ...editingDriver,
         name: formName.trim(),
         phone: formPhone.trim(),
+        email: formEmail.trim().toLowerCase() || editingDriver.email,
         vehicleInfo: formVehicle.trim() || undefined,
         driverCode: formCode.trim() || undefined,
-        specialtyCategory: formCategory,
-        specialtyLabel: catLabelMap[formCategory],
-        password: formPassword.trim() || editingDriver.password,
+        specialtyCategory: primaryCat,
+        specialtyLabel: catLabelMap[primaryCat],
+        allowedCategories: finalAllowed,
+        maxWeightKg: parsedWeight,
+        availabilityStatus: formAvailability,
       };
       await updateAccount(updated);
-      Alert.alert('Distribuidor Actualizado 🎉', `${updated.name} fue actualizado exitosamente.`);
+      Alert.alert('Distribuidor Actualizado', `${updated.name} fue actualizado exitosamente.`);
     } else {
-      // Registrar nuevo chofer
       const newAcc: UserAccount = {
         id: `user-dist-${Date.now()}`,
         username: formUsername.trim().toLowerCase() || `dist_${Date.now()}`,
-        password: formPassword.trim() || '123',
+        email: formEmail.trim().toLowerCase() || undefined,
         name: formName.trim(),
         phone: formPhone.trim(),
         role: 'DISTRIBUTOR',
         vehicleInfo: formVehicle.trim() || `Camión (Placa Z${Math.floor(100 + Math.random() * 900)})`,
         driverCode: formCode.trim() || `DIST-0${allDrivers.length + 1}`,
-        specialtyCategory: formCategory,
-        specialtyLabel: catLabelMap[formCategory],
+        specialtyCategory: primaryCat,
+        specialtyLabel: catLabelMap[primaryCat],
+        allowedCategories: finalAllowed,
+        maxWeightKg: parsedWeight,
+        maxStops: 22,
+        availabilityStatus: formAvailability,
       };
       await registerUser(newAcc);
-      Alert.alert('Distribuidor Registrado 🚀', `${newAcc.name} ha sido dado de alta en la flota.`);
+      Alert.alert(
+        'Distribuidor Registrado',
+        `${newAcc.name} fue agregado a la flota. Recuerda habilitar su rol de distribuidor en la gestión de cuentas.`
+      );
     }
 
     setIsModalOpen(false);
@@ -190,17 +243,27 @@ export const DriverListScreen: React.FC<Props> = ({ navigation }) => {
 
   // Llamada telefónica
   const handleCall = (phone: string, name: string) => {
-    Linking.openURL(`tel:${phone}`).catch(() => {
+    const telUrl = buildTelUrl(phone);
+    if (!telUrl) {
+      Alert.alert('Contacto', `Número no válido para ${name}.`);
+      return;
+    }
+    Linking.openURL(telUrl).catch(() => {
       Alert.alert('Contacto', `Llamar a ${name}: ${phone}`);
     });
   };
 
   // WhatsApp
   const handleWhatsApp = (phone: string, name: string) => {
-    const cleanPhone = phone.replace(/\D/g, '');
-    const prefix = cleanPhone.length === 9 ? '51' : '';
-    const message = encodeURIComponent(`Hola ${name}, te saludamos de la Central de Despacho.`);
-    Linking.openURL(`https://wa.me/${prefix}${cleanPhone}?text=${message}`).catch(() => {
+    const waUrl = buildWhatsAppUrl(
+      phone,
+      `Hola ${name}, te saludamos de la Central de Despacho.`
+    );
+    if (!waUrl) {
+      Alert.alert('WhatsApp', `Número no válido para ${name}.`);
+      return;
+    }
+    Linking.openURL(waUrl).catch(() => {
       Alert.alert('WhatsApp', `Enviar mensaje a ${phone}`);
     });
   };
@@ -302,6 +365,18 @@ export const DriverListScreen: React.FC<Props> = ({ navigation }) => {
               : '💧';
 
           const activeCount = getActiveOrdersCountForDriver(item.name);
+          const driverActiveOrders = getActiveOrdersForDriver(item, orders);
+          const activeKg = calculateActiveTruckPayloadKg(driverActiveOrders, products);
+          const maxKg = item.maxWeightKg || 800;
+          const loadPct = Math.min(100, Math.round((activeKg / maxKg) * 100));
+          const allowedCats = getDriverAllowedCategories(item);
+          const availStatus = item.availabilityStatus || 'AVAILABLE';
+          const statusMeta =
+            availStatus === 'MAINTENANCE'
+              ? { label: 'Mantenimiento', bg: '#FEE2E2', color: '#B91C1C' }
+              : availStatus === 'ON_ROUTE'
+              ? { label: 'En ruta', bg: '#DBEAFE', color: '#1D4ED8' }
+              : { label: 'Disponible', bg: '#D1FAE5', color: '#047857' };
 
           return (
             <View style={styles.driverCard}>
@@ -311,12 +386,40 @@ export const DriverListScreen: React.FC<Props> = ({ navigation }) => {
                 </View>
 
                 <View style={{ flex: 1, marginLeft: 10 }}>
-                  <Text style={styles.driverName}>{item.name}</Text>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                    <Text style={styles.driverName} numberOfLines={1}>
+                      {item.name}
+                    </Text>
+                    <View
+                      style={{
+                        backgroundColor: statusMeta.bg,
+                        paddingHorizontal: 7,
+                        paddingVertical: 2,
+                        borderRadius: 999,
+                      }}
+                    >
+                      <Text style={{ fontSize: 10, fontWeight: '800', color: statusMeta.color }}>
+                        {statusMeta.label}
+                      </Text>
+                    </View>
+                  </View>
                   <View style={styles.driverCodeRow}>
                     <Text style={styles.driverCodeText}>{item.driverCode || 'DIST'}</Text>
                     <Text style={styles.driverDot}>•</Text>
-                    <Text style={styles.driverSpecialtyText}>
-                      {item.specialtyLabel || 'Distribuidor'}
+                    <Text style={styles.driverSpecialtyText} numberOfLines={1}>
+                      {allowedCats.includes('GAS')
+                        ? 'Gas GLP (Exclusivo)'
+                        : allowedCats
+                            .map((c) =>
+                              c === 'WATER'
+                                ? 'Agua'
+                                : c === 'BAKERY'
+                                ? 'Panadería'
+                                : c === 'CLEANING'
+                                ? 'Limpieza'
+                                : c
+                            )
+                            .join(' + ')}
                     </Text>
                   </View>
                 </View>
@@ -353,8 +456,36 @@ export const DriverListScreen: React.FC<Props> = ({ navigation }) => {
                 <View style={styles.detailItem}>
                   <Ionicons name="cube-outline" size={14} color={COLORS.primary} />
                   <Text style={[styles.detailItemText, { fontWeight: '700', color: COLORS.primary }]}>
-                    {activeCount} {activeCount === 1 ? 'pedido activo' : 'pedidos activos'}
+                    {activeCount} {activeCount === 1 ? 'activo' : 'activos'}
                   </Text>
+                </View>
+              </View>
+
+              {/* Barra de ocupación física en kg */}
+              <View style={{ marginTop: 8 }}>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginBottom: 4 }}>
+                  <Text style={{ fontSize: 11, fontWeight: '600', color: '#64748B' }}>
+                    Carga activa en tolva
+                  </Text>
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: '800',
+                      color: loadPct >= 90 ? '#DC2626' : '#0F172A',
+                    }}
+                  >
+                    {activeKg} / {maxKg} kg ({loadPct}%)
+                  </Text>
+                </View>
+                <View style={{ height: 6, backgroundColor: '#F1F5F9', borderRadius: 3, overflow: 'hidden' }}>
+                  <View
+                    style={{
+                      width: `${Math.max(3, loadPct)}%`,
+                      height: '100%',
+                      backgroundColor:
+                        loadPct >= 90 ? '#DC2626' : loadPct >= 70 ? '#D97706' : '#059669',
+                    }}
+                  />
                 </View>
               </View>
 
@@ -415,66 +546,118 @@ export const DriverListScreen: React.FC<Props> = ({ navigation }) => {
             </View>
 
             <ScrollView showsVerticalScrollIndicator={false} style={{ maxHeight: 420 }}>
-              <Text style={styles.inputLabel}>Nombre Completo</Text>
+              <Text style={styles.inputLabel}>Nombre</Text>
               <TextInput
                 style={styles.textInput}
                 value={formName}
                 onChangeText={setFormName}
-                placeholder="Ej. Marco Mamani"
+                placeholder="Marco Mamani"
                 placeholderTextColor="#94A3B8"
               />
 
-              <Text style={styles.inputLabel}>Teléfono Celular (WhatsApp)</Text>
+              <Text style={styles.inputLabel}>Celular</Text>
               <TextInput
                 style={styles.textInput}
                 value={formPhone}
                 onChangeText={setFormPhone}
-                placeholder="Ej. 952001122"
+                placeholder="952001122"
                 placeholderTextColor="#94A3B8"
                 keyboardType="phone-pad"
               />
 
-              <Text style={styles.inputLabel}>Vehículo Asignado y Placa</Text>
+              <Text style={styles.inputLabel}>Vehículo y placa</Text>
               <TextInput
                 style={styles.textInput}
                 value={formVehicle}
                 onChangeText={setFormVehicle}
-                placeholder="Ej. Camión 04 (Placa Z4C-230)"
+                placeholder="Camión 04 (Z4C-230)"
                 placeholderTextColor="#94A3B8"
               />
 
-              <Text style={styles.inputLabel}>Código Único de Distribuidor</Text>
+              <Text style={styles.inputLabel}>Código</Text>
               <TextInput
                 style={styles.textInput}
                 value={formCode}
                 onChangeText={setFormCode}
-                placeholder="Ej. DIST-05"
+                placeholder="DIST-05"
                 placeholderTextColor="#94A3B8"
               />
 
-              <Text style={styles.inputLabel}>Rubro Especializado de Carga</Text>
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginBottom: 12 }}>
+              <Text style={styles.inputLabel}>Rubros habilitados (seguridad de carga)</Text>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginBottom: 6 }}>
                 {[
-                  { key: 'WATER' as ProductCategory, label: '💧 Agua Purificada' },
-                  { key: 'GAS' as ProductCategory, label: '🔥 Gas GLP' },
-                  { key: 'BAKERY' as ProductCategory, label: '🥖 Panadería' },
-                  { key: 'CLEANING' as ProductCategory, label: '🧴 Limpieza' },
-                ].map((cat) => (
+                  { key: 'WATER' as ProductCategory, label: 'Agua' },
+                  { key: 'GAS' as ProductCategory, label: 'Gas GLP (Exclusivo)' },
+                  { key: 'BAKERY' as ProductCategory, label: 'Panadería' },
+                  { key: 'CLEANING' as ProductCategory, label: 'Limpieza' },
+                ].map((cat) => {
+                  const isSel = formAllowedCategories.includes(cat.key);
+                  return (
+                    <TouchableOpacity
+                      key={cat.key}
+                      style={[
+                        styles.categoryOptionBtn,
+                        isSel && styles.categoryOptionBtnActive,
+                      ]}
+                      onPress={() => handleToggleAllowedCategory(cat.key)}
+                    >
+                      <Text
+                        style={[
+                          styles.categoryOptionBtnText,
+                          isSel && styles.categoryOptionBtnTextActive,
+                        ]}
+                      >
+                        {cat.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+              {formAllowedCategories.includes('GAS') && (
+                <Text style={{ fontSize: 11, color: '#B45309', marginBottom: 10 }}>
+                  Por normativa de seguridad, las unidades de Gas GLP solo transportan balones.
+                </Text>
+              )}
+
+              <Text style={styles.inputLabel}>Capacidad máxima del vehículo (kg)</Text>
+              <TextInput
+                style={styles.textInput}
+                value={formMaxWeightKg}
+                onChangeText={setFormMaxWeightKg}
+                placeholder="800"
+                placeholderTextColor="#94A3B8"
+                keyboardType="numeric"
+                maxLength={5}
+              />
+
+              <Text style={styles.inputLabel}>Estado de la unidad</Text>
+              <View style={{ flexDirection: 'row', gap: 6, marginBottom: 12 }}>
+                {(
+                  [
+                    { key: 'AVAILABLE', label: 'Disponible' },
+                    { key: 'ON_ROUTE', label: 'En ruta' },
+                    { key: 'MAINTENANCE', label: 'Mantenimiento' },
+                  ] as Array<{ key: VehicleAvailabilityStatus; label: string }>
+                ).map((st) => (
                   <TouchableOpacity
-                    key={cat.key}
+                    key={st.key}
                     style={[
                       styles.categoryOptionBtn,
-                      formCategory === cat.key && styles.categoryOptionBtnActive,
+                      { flex: 1, alignItems: 'center' },
+                      formAvailability === st.key && styles.categoryOptionBtnActive,
                     ]}
-                    onPress={() => setFormCategory(cat.key)}
+                    onPress={() => {
+                      hapticSelection();
+                      setFormAvailability(st.key);
+                    }}
                   >
                     <Text
                       style={[
                         styles.categoryOptionBtnText,
-                        formCategory === cat.key && styles.categoryOptionBtnTextActive,
+                        formAvailability === st.key && styles.categoryOptionBtnTextActive,
                       ]}
                     >
-                      {cat.label}
+                      {st.label}
                     </Text>
                   </TouchableOpacity>
                 ))}
@@ -482,25 +665,27 @@ export const DriverListScreen: React.FC<Props> = ({ navigation }) => {
 
               {!editingDriver && (
                 <>
-                  <Text style={styles.inputLabel}>Usuario de Acceso</Text>
+                  <Text style={styles.inputLabel}>Usuario</Text>
                   <TextInput
                     style={styles.textInput}
                     value={formUsername}
                     onChangeText={setFormUsername}
-                    placeholder="Ej. dist_marco"
+                    placeholder="dist_marco"
                     placeholderTextColor="#94A3B8"
                     autoCapitalize="none"
                   />
                 </>
               )}
 
-              <Text style={styles.inputLabel}>Contraseña de Acceso</Text>
+              <Text style={styles.inputLabel}>Correo de acceso</Text>
               <TextInput
                 style={styles.textInput}
-                value={formPassword}
-                onChangeText={setFormPassword}
-                placeholder="Clave de acceso"
+                value={formEmail}
+                onChangeText={setFormEmail}
+                placeholder="chofer@empresa.com"
                 placeholderTextColor="#94A3B8"
+                keyboardType="email-address"
+                autoCapitalize="none"
               />
 
               <View style={styles.modalButtonsRow}>

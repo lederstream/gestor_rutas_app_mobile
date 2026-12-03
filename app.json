@@ -4,30 +4,67 @@
     "slug": "gestor-rutas-app-mobile",
     "version": "1.0.0",
     "orientation": "portrait",
+    "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
     "newArchEnabled": false,
     "splash": {
+      "image": "./assets/splash-icon.png",
       "resizeMode": "contain",
       "backgroundColor": "#0F172A"
     },
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "bundleIdentifier": "com.gestorrutas.app",
+      "infoPlist": {
+        "NSCameraUsageDescription": "Gestor de Rutas necesita acceso a la cámara para capturar fotos de comprobantes y evidencias de despacho.",
+        "NSPhotoLibraryUsageDescription": "Gestor de Rutas necesita acceso a tu galería para adjuntar comprobantes de pago o fotos de productos."
+      }
     },
     "android": {
+      "package": "com.gestorrutas.app",
       "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#0F172A"
       },
-      "useCleartextTraffic": true
+      "permissions": [
+        "android.permission.ACCESS_COARSE_LOCATION",
+        "android.permission.ACCESS_FINE_LOCATION",
+        "android.permission.CAMERA",
+        "android.permission.READ_MEDIA_IMAGES",
+        "android.permission.ACCESS_NETWORK_STATE",
+        "android.permission.RECORD_AUDIO"
+      ]
     },
     "plugins": [
       "expo-asset",
-      "expo-font",
+      [
+        "expo-font",
+        {
+          "fonts": [
+            "./assets/fonts/ionicons.ttf"
+          ]
+        }
+      ],
+      "expo-sqlite",
       [
         "expo-location",
         {
-          "locationAlwaysAndWhenInUsePermission": "Gestor de Rutas necesita tu ubicación para calcular las distancias en tiempo real hacia las entregas."
+          "locationAlwaysAndWhenInUsePermission": "Gestor de Rutas necesita tu ubicación para calcular las distancias y optimizar las rutas en tiempo real."
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Gestor de Rutas necesita acceso a tus fotos para adjuntar comprobantes de pedidos.",
+          "cameraPermission": "Gestor de Rutas necesita acceso a la cámara para tomar evidencia fotográfica de los despachos."
         }
       ]
-    ]
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "4c07b11a-8aa7-4926-af70-909c86d145f7"
+      }
+    },
+    "owner": "lederstream"
   }
 }

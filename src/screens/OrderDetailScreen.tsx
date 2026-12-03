@@ -19,9 +19,15 @@ import { Ionicons } from '@expo/vector-icons';
 import { RootStackParamList } from '../navigation/RootNavigator';
 import { useAuth } from '../context/AuthContext';
 import { useOrders } from '../context/OrderContext';
+import { useProducts } from '../context/ProductContext';
 import { OrderStatus, OrderPriority } from '../models/Order';
+import {
+  calculateItemsWeightKg,
+  evaluateDriverForOrder,
+} from '../domain/services/dispatchEngine';
 import { isB2BCustomer } from '../models/Customer';
 import { hapticImpact, hapticNotification, hapticSelection } from '../utils/haptics';
+import { buildTelUrl, buildWhatsAppUrl } from '../utils/security';
 import {
   COLORS,
   CATEGORY_CONFIG,
@@ -41,25 +47,55 @@ import { Header } from '../components/common/Header';
 import { StatusBadge } from '../components/orders/StatusBadge';
 import { PriorityBadge } from '../components/orders/PriorityBadge';
 import { CustomButton } from '../components/common/CustomButton';
+import { EvidencePickerCard } from '../presentation/components/EvidencePickerCard';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'OrderDetailScreen'>;
 
 export const OrderDetailScreen: React.FC<Props> = ({ route, navigation }) => {
   const { orderId } = route.params;
-  const { user } = useAuth();
+  const { user, accounts } = useAuth();
   const isAdmin = user?.role === 'ADMIN';
-  const { getOrderById, updateOrderStatus, updateOrder, deleteOrder } = useOrders();
+  const isClient = user?.role === 'CLIENT';
+  const canOperateOrder = !isClient;
+  const {
+    orders,
+    getOrderById,
+    updateOrderStatus,
+    updateOrder,
+    deleteOrder,
+    attachOrderEvidence,
+    removeOrderEvidence,
+  } = useOrders();
+  const { products } = useProducts();
 
   const order = getOrderById(orderId);
+  const availableDrivers = accounts.filter((acc) => acc.role === 'DISTRIBUTOR');
+  const orderWeightKg = order ? calculateItemsWeightKg(order.items, products) : 0;
+  const evaluatedDrivers = order
+    ? availableDrivers
+        .map((drv) =>
+          evaluateDriverForOrder({
+            driver: drv,
+            orderCategories: [order.category],
+            orderWeightKg,
+            allOrders: orders.filter((o) => o.id !== order.id),
+            catalog: products,
+            targetDistrict: order.district,
+          })
+        )
+        .sort((a, b) => Number(b.eligible) - Number(a.eligible) || b.score - a.score)
+    : [];
 
-  // Estados para modal de edición de pedido
+  // Estados para modales de edición y reasignación de conductor
   const [isEditModalVisible, setIsEditModalVisible] = useState(false);
+  const [isDriverModalVisible, setIsDriverModalVisible] = useState(false);
   const [editPriority, setEditPriority] = useState<OrderPriority>(order?.priority || 'NORMAL');
   const [editAddress, setEditAddress] = useState(order?.deliveryAddress || '');
   const [editReference, setEditReference] = useState(order?.addressReference || '');
   const [editScheduledTime, setEditScheduledTime] = useState(order?.scheduledTime || '');
   const [editNotes, setEditNotes] = useState(order?.notes || '');
   const [editAmountPaid, setEditAmountPaid] = useState<string>('');
+  const [editErrors, setEditErrors] = useState<Record<string, string>>({});
 
   const handleOpenEditModal = () => {
     if (!order) return;
@@ -69,21 +105,35 @@ export const OrderDetailScreen: React.FC<Props> = ({ route, navigation }) => {
     setEditScheduledTime(order.scheduledTime || '');
     setEditNotes(order.notes || '');
     setEditAmountPaid(order.amountPaid ? String(order.amountPaid) : '');
+    setEditErrors({});
     hapticImpact('light');
     setIsEditModalVisible(true);
   };
 
   const handleSaveEdit = () => {
     if (!order) return;
-    if (!editAddress.trim()) {
+    const validationErrors: Record<string, string> = {};
+    if (!editAddress.trim() || editAddress.trim().length < 5) {
+      validationErrors.address = 'Ingresa una dirección válida (mínimo 5 caracteres).';
+    }
+
+    const trimmedCash = editAmountPaid.trim();
+    const parsedCash = parseFloat(trimmedCash);
+    if (order.paymentMethod === 'CASH' && trimmedCash.length > 0) {
+      if (isNaN(parsedCash) || parsedCash < order.totalAmount) {
+        validationErrors.amountPaid = `Debe ser igual o mayor al total (${formatCurrency(order.totalAmount)}).`;
+      }
+    }
+
+    if (Object.keys(validationErrors).length > 0) {
+      setEditErrors(validationErrors);
       hapticNotification('error');
-      Alert.alert('Dirección Requerida', 'La dirección de entrega no puede quedar vacía.');
       return;
     }
 
+    setEditErrors({});
     hapticImpact('medium');
 
-    const parsedCash = parseFloat(editAmountPaid);
     const validCash = !isNaN(parsedCash) && parsedCash >= order.totalAmount ? parsedCash : undefined;
     const computedChange = validCash && validCash > order.totalAmount ? validCash - order.totalAmount : undefined;
 
@@ -101,8 +151,8 @@ export const OrderDetailScreen: React.FC<Props> = ({ route, navigation }) => {
     hapticNotification('success');
     setIsEditModalVisible(false);
     Alert.alert(
-      'Solicitud Actualizada 🎉',
-      'La prioridad y los datos del despacho fueron guardados correctamente en memoria.'
+      'Pedido actualizado',
+      'Los cambios del pedido se guardaron correctamente.'
     );
   };
 
@@ -129,7 +179,7 @@ export const OrderDetailScreen: React.FC<Props> = ({ route, navigation }) => {
           <Ionicons name="alert-circle-outline" size={56} color={COLORS.danger} />
           <Text style={styles.notFoundTitle}>Pedido no encontrado</Text>
           <Text style={styles.notFoundText}>
-            El código de pedido solicitado no existe o fue eliminado de la memoria.
+            Este pedido ya no está disponible o fue eliminado.
           </Text>
           <CustomButton
             title="Volver a la lista"
@@ -147,26 +197,28 @@ export const OrderDetailScreen: React.FC<Props> = ({ route, navigation }) => {
     icon: 'cash-outline',
   };
 
-  // Call customer
   const handleCallCustomer = () => {
-    Linking.openURL(`tel:${order.customerPhone}`).catch(() => {
-      Alert.alert(
-        'Contacto Telefónico',
-        `Llamar a ${order.customerName} al número ${order.customerPhone}`
-      );
+    const telUrl = buildTelUrl(order.customerPhone);
+    if (!telUrl) {
+      Alert.alert('Teléfono no disponible', 'Este pedido no tiene un número válido registrado.');
+      return;
+    }
+    Linking.openURL(telUrl).catch(() => {
+      Alert.alert('Contacto', `Llamar a ${order.customerName}: ${order.customerPhone}`);
     });
   };
 
-  // WhatsApp simulation
   const handleWhatsApp = () => {
-    const text = encodeURIComponent(
-      `Hola ${order.customerName}, le saludamos de Gestor de Rutas. Estamos en camino con su pedido ${order.orderCode}.`
+    const waUrl = buildWhatsAppUrl(
+      order.customerPhone,
+      `Hola ${order.customerName}, te saludamos de Gestor de Rutas. Estamos en camino con tu pedido ${order.orderCode}.`
     );
-    Linking.openURL(`https://wa.me/51${order.customerPhone}?text=${text}`).catch(() => {
-      Alert.alert(
-        'WhatsApp',
-        `Mensaje enviado a ${order.customerPhone}`
-      );
+    if (!waUrl) {
+      Alert.alert('WhatsApp no disponible', 'Número telefónico no válido.');
+      return;
+    }
+    Linking.openURL(waUrl).catch(() => {
+      Alert.alert('WhatsApp', `No se pudo abrir WhatsApp para ${order.customerPhone}.`);
     });
   };
 
@@ -210,20 +262,17 @@ export const OrderDetailScreen: React.FC<Props> = ({ route, navigation }) => {
   const handleSetStatus = (newStatus: OrderStatus) => {
     if (newStatus === 'DELIVERED') {
       Alert.alert(
-        'Confirmar Entrega Conforme 📦',
-        `Cliente: ${order.customerName}\n` +
-        `Total a cobrar: ${formatCurrency(order.totalAmount)} (${
-          order.paymentMethod === 'CASH'
-            ? '💵 Efectivo'
-            : order.paymentMethod === 'YAPE_PLIN'
-            ? '📱 Yape / Plin'
-            : '💳 POS / Transferencia'
-        })\n\n` +
-        `¿Confirmas la recepción satisfactoria de los productos y el cobro conforme?`,
+        'Confirmar entrega',
+        `${order.customerName}\nCobrar ${formatCurrency(order.totalAmount)} (${order.paymentMethod === 'CASH'
+          ? 'Efectivo'
+          : order.paymentMethod === 'YAPE_PLIN'
+            ? 'Yape / Plin'
+            : 'POS / Transferencia'
+        })`,
         [
           { text: 'Cancelar', style: 'cancel' },
           {
-            text: 'Sí, Confirmar Entrega',
+            text: 'Confirmar',
             style: 'default',
             onPress: () => {
               hapticImpact('heavy');
@@ -265,13 +314,17 @@ export const OrderDetailScreen: React.FC<Props> = ({ route, navigation }) => {
           text: 'Eliminar',
           style: 'destructive',
           onPress: () => {
+            hapticNotification('warning');
             deleteOrder(order.id);
+            Alert.alert('Pedido eliminado', `Se eliminó el registro ${order.orderCode}.`);
             navigation.goBack();
           },
         },
       ]
     );
   };
+
+  const canDeleteOrder = isAdmin;
 
   return (
     <SafeAreaView style={styles.safeArea} edges={['top', 'bottom']}>
@@ -281,8 +334,8 @@ export const OrderDetailScreen: React.FC<Props> = ({ route, navigation }) => {
         subtitle={`${categoryConfig?.label.split(' ')[0] || 'Despacho'} • ${formatDateTime(order.createdAt)}`}
         showBackButton={true}
         onBackPress={() => navigation.goBack()}
-        rightActionIcon={isAdmin ? "trash-outline" : undefined}
-        onRightActionPress={isAdmin ? handleDeleteOrder : undefined}
+        rightActionIcon={canDeleteOrder ? 'trash-outline' : undefined}
+        onRightActionPress={canDeleteOrder ? handleDeleteOrder : undefined}
       />
 
       <ScrollView
@@ -313,7 +366,7 @@ export const OrderDetailScreen: React.FC<Props> = ({ route, navigation }) => {
                         : { color: '#047857' },
                     ]}
                   >
-                    {isB2BCustomer({ name: order.customerName }) ? 'B2B' : 'B2C'}
+                    {isB2BCustomer({ name: order.customerName }) ? 'Negocio' : 'Hogar'}
                   </Text>
                 </View>
               </View>
@@ -333,37 +386,39 @@ export const OrderDetailScreen: React.FC<Props> = ({ route, navigation }) => {
             </View>
           </View>
 
-          {/* Fila de 3 Acciones Rápidas Ergonómicas */}
-          <View style={styles.quickActionsRow}>
-            <TouchableOpacity
-              style={styles.quickGpsBtn}
-              onPress={handleOpenGoogleMaps}
-              activeOpacity={0.8}
-            >
-              <Ionicons name="navigate" size={15} color="#FFFFFF" />
-              <Text style={styles.quickGpsBtnText}>GPS</Text>
-            </TouchableOpacity>
+          {/* Acciones rápidas de contacto y GPS (solo para operadores) */}
+          {canOperateOrder && (
+            <View style={styles.quickActionsRow}>
+              <TouchableOpacity
+                style={styles.quickGpsBtn}
+                onPress={handleOpenGoogleMaps}
+                activeOpacity={0.8}
+              >
+                <Ionicons name="navigate" size={15} color="#FFFFFF" />
+                <Text style={styles.quickGpsBtnText}>GPS</Text>
+              </TouchableOpacity>
 
-            <TouchableOpacity
-              style={styles.quickContactBtn}
-              onPress={handleCallCustomer}
-              activeOpacity={0.8}
-            >
-              <Ionicons name="call" size={15} color={COLORS.primary} />
-              <Text style={styles.quickContactBtnText}>Llamar</Text>
-            </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.quickContactBtn}
+                onPress={handleCallCustomer}
+                activeOpacity={0.8}
+              >
+                <Ionicons name="call" size={15} color={COLORS.primary} />
+                <Text style={styles.quickContactBtnText}>Llamar</Text>
+              </TouchableOpacity>
 
-            <TouchableOpacity
-              style={[styles.quickContactBtn, styles.quickWhatsappBtn]}
-              onPress={handleWhatsApp}
-              activeOpacity={0.8}
-            >
-              <Ionicons name="logo-whatsapp" size={16} color="#16A34A" />
-              <Text style={[styles.quickContactBtnText, { color: '#16A34A' }]}>
-                WhatsApp
-              </Text>
-            </TouchableOpacity>
-          </View>
+              <TouchableOpacity
+                style={[styles.quickContactBtn, styles.quickWhatsappBtn]}
+                onPress={handleWhatsApp}
+                activeOpacity={0.8}
+              >
+                <Ionicons name="logo-whatsapp" size={16} color="#16A34A" />
+                <Text style={[styles.quickContactBtnText, { color: '#16A34A' }]}>
+                  WhatsApp
+                </Text>
+              </TouchableOpacity>
+            </View>
+          )}
 
           {/* Si ya fue entregado */}
           {order.deliveredAt && (
@@ -372,20 +427,49 @@ export const OrderDetailScreen: React.FC<Props> = ({ route, navigation }) => {
               <Text style={styles.deliveredAtText}>
                 Entregado el {formatDateTime(order.deliveredAt)}
               </Text>
+              {order.rating ? (
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3, marginLeft: 'auto' }}>
+                  <Ionicons name="star" size={14} color="#F59E0B" />
+                  <Text style={{ fontSize: 12, fontWeight: '800', color: '#B45309' }}>
+                    {order.rating}/5
+                  </Text>
+                </View>
+              ) : null}
             </View>
           )}
 
-          {/* Botón de Edición (Admin) */}
+          {/* Conductor asignado y acciones de Admin */}
           {isAdmin && (
-            <TouchableOpacity
-              style={styles.editOrderBannerBtn}
-              onPress={handleOpenEditModal}
-              activeOpacity={0.8}
-            >
-              <Ionicons name="create-outline" size={15} color={COLORS.primary} />
-              <Text style={styles.editOrderBannerText}>Editar Datos del Despacho</Text>
-              <Ionicons name="chevron-forward" size={14} color={COLORS.primary} />
-            </TouchableOpacity>
+            <View style={{ gap: 8, marginTop: 10 }}>
+              <TouchableOpacity
+                style={styles.editOrderBannerBtn}
+                onPress={() => {
+                  hapticImpact('light');
+                  setIsDriverModalVisible(true);
+                }}
+                activeOpacity={0.8}
+              >
+                <Ionicons name="bicycle-outline" size={15} color="#0284C7" />
+                <Text style={[styles.editOrderBannerText, { color: '#0369A1' }]}>
+                  {order.driverAssigned
+                    ? `Conductor: ${order.driverAssigned}`
+                    : 'Asignar conductor'}
+                </Text>
+                <Text style={{ fontSize: 11.5, fontWeight: '700', color: COLORS.primary }}>
+                  Cambiar
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.editOrderBannerBtn}
+                onPress={handleOpenEditModal}
+                activeOpacity={0.8}
+              >
+                <Ionicons name="create-outline" size={15} color={COLORS.primary} />
+                <Text style={styles.editOrderBannerText}>Editar Datos del Despacho</Text>
+                <Ionicons name="chevron-forward" size={14} color={COLORS.primary} />
+              </TouchableOpacity>
+            </View>
           )}
         </View>
 
@@ -435,21 +519,25 @@ export const OrderDetailScreen: React.FC<Props> = ({ route, navigation }) => {
               </Text>
             </View>
 
-            <View style={styles.counterControlGroup}>
-              <TouchableOpacity
-                style={styles.counterBtnSmall}
-                onPress={() => handleUpdateReturnedContainers(-1)}
-              >
-                <Ionicons name="remove" size={16} color={COLORS.textPrimary} />
-              </TouchableOpacity>
+            {canOperateOrder ? (
+              <View style={styles.counterControlGroup}>
+                <TouchableOpacity
+                  style={styles.counterBtnSmall}
+                  onPress={() => handleUpdateReturnedContainers(-1)}
+                >
+                  <Ionicons name="remove" size={16} color={COLORS.textPrimary} />
+                </TouchableOpacity>
+                <Text style={styles.counterQtyTextLarge}>{order.returnedContainers || 0}</Text>
+                <TouchableOpacity
+                  style={styles.counterBtnSmall}
+                  onPress={() => handleUpdateReturnedContainers(1)}
+                >
+                  <Ionicons name="add" size={16} color={COLORS.textPrimary} />
+                </TouchableOpacity>
+              </View>
+            ) : (
               <Text style={styles.counterQtyTextLarge}>{order.returnedContainers || 0}</Text>
-              <TouchableOpacity
-                style={styles.counterBtnSmall}
-                onPress={() => handleUpdateReturnedContainers(1)}
-              >
-                <Ionicons name="add" size={16} color={COLORS.textPrimary} />
-              </TouchableOpacity>
-            </View>
+            )}
           </View>
 
           <View style={styles.infoDivider} />
@@ -486,6 +574,50 @@ export const OrderDetailScreen: React.FC<Props> = ({ route, navigation }) => {
               </Text>
             </View>
           </View>
+
+          {/* Validación rápida de pago para Admin y Repartidor (útil para comprobar Yape/Plin) */}
+          {canOperateOrder && order.status !== 'CANCELLED' && (
+            <TouchableOpacity
+              style={{
+                marginTop: 10,
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 6,
+                paddingVertical: 9,
+                borderRadius: RADIUS.sm,
+                borderWidth: 1,
+                borderColor: order.paymentStatus === 'PAID' ? '#A7F3D0' : '#BFDBFE',
+                backgroundColor: order.paymentStatus === 'PAID' ? '#ECFDF5' : '#EFF6FF',
+              }}
+              onPress={() => {
+                hapticNotification('success');
+                const nextStatus = order.paymentStatus === 'PAID' ? 'PENDING' : 'PAID';
+                updateOrder({
+                  ...order,
+                  paymentStatus: nextStatus,
+                });
+              }}
+              activeOpacity={0.8}
+            >
+              <Ionicons
+                name={order.paymentStatus === 'PAID' ? 'checkmark-done-circle' : 'shield-checkmark-outline'}
+                size={16}
+                color={order.paymentStatus === 'PAID' ? '#059669' : COLORS.primary}
+              />
+              <Text
+                style={{
+                  fontSize: 12.5,
+                  fontWeight: '700',
+                  color: order.paymentStatus === 'PAID' ? '#065F46' : COLORS.primary,
+                }}
+              >
+                {order.paymentStatus === 'PAID'
+                  ? 'Pago verificado (toca para revertir)'
+                  : 'Confirmar pago recibido'}
+              </Text>
+            </TouchableOpacity>
+          )}
 
           {/* Instrucciones de Cobro y Vuelto si es Efectivo (Solo Lectura Instructivo para Repartidor) */}
           {order.paymentMethod === 'CASH' && (
@@ -537,7 +669,7 @@ export const OrderDetailScreen: React.FC<Props> = ({ route, navigation }) => {
               <View style={styles.noteItemRow}>
                 <Ionicons name="time-outline" size={15} color="#475569" />
                 <Text style={styles.noteItemText}>
-                  Ventana de entrega: <Text style={{ fontWeight: '700' }}>{order.scheduledTime}</Text>
+                  Ventana horaria: <Text style={{ fontWeight: '700' }}>{order.scheduledTime}</Text>
                 </Text>
               </View>
             ) : null}
@@ -552,11 +684,53 @@ export const OrderDetailScreen: React.FC<Props> = ({ route, navigation }) => {
             ) : null}
           </View>
         )}
+
+        {/* Estado de respaldo: visible solo cuando está pendiente o con error */}
+        {(!order.synced || Boolean(order.lastSyncError)) && (
+          <View style={styles.syncInfoCard}>
+            <View style={styles.syncInfoRow}>
+              <Ionicons
+                name={
+                  order.syncStatus === 'ERROR'
+                    ? 'alert-circle'
+                    : 'cloud-upload'
+                }
+                size={18}
+                color={
+                  order.syncStatus === 'ERROR'
+                    ? COLORS.danger
+                    : COLORS.warning
+                }
+              />
+              <View style={{ flex: 1 }}>
+                <Text style={styles.syncInfoTitle}>
+                  {order.syncStatus === 'SYNCING'
+                    ? 'Sincronizando...'
+                    : order.syncStatus === 'ERROR'
+                      ? 'No se pudo respaldar'
+                      : 'Guardado en el equipo · Pendiente'}
+                </Text>
+                {order.lastSyncError ? (
+                  <Text style={styles.syncInfoErrorText}>{order.lastSyncError}</Text>
+                ) : null}
+              </View>
+            </View>
+          </View>
+        )}
+
+        <EvidencePickerCard
+          localUri={order.evidenceUri}
+          remoteUrl={order.evidenceUrl}
+          onImageSelected={(uri) => attachOrderEvidence(order.id, uri)}
+          onImageRemoved={() => removeOrderEvidence(order.id)}
+          title="Foto o comprobante"
+          editable={true}
+        />
       </ScrollView>
 
-      {/* BARRA DE ACCIÓN FIJA INFERIOR (STICKY FOOTER - CERO SCROLL) */}
+      {/* Barra de acción fija inferior */}
       <View style={styles.stickyFooter}>
-        {order.status === 'PENDING' && (
+        {canOperateOrder && order.status === 'PENDING' && (
           <View style={styles.footerRowTwoBtns}>
             <TouchableOpacity
               style={styles.footerOutlineBtn}
@@ -578,7 +752,26 @@ export const OrderDetailScreen: React.FC<Props> = ({ route, navigation }) => {
           </View>
         )}
 
-        {order.status === 'IN_TRANSIT' && (
+        {isClient && order.status === 'PENDING' && (
+          <View style={styles.footerRowTwoBtns}>
+            <TouchableOpacity
+              style={styles.footerOutlineBtn}
+              onPress={() => handleSetStatus('CANCELLED')}
+              activeOpacity={0.8}
+            >
+              <Ionicons name="close-circle-outline" size={16} color={COLORS.danger} />
+              <Text style={styles.footerOutlineBtnText}>Cancelar Pedido</Text>
+            </TouchableOpacity>
+            <View style={[styles.completedBannerCompact, { flex: 1.5, backgroundColor: '#EFF6FF', borderColor: '#BFDBFE' }]}>
+              <Ionicons name="time-outline" size={18} color={COLORS.primary} />
+              <Text style={[styles.completedTitleCompact, { color: COLORS.primary, fontSize: 12 }]}>
+                En preparación en almacén
+              </Text>
+            </View>
+          </View>
+        )}
+
+        {canOperateOrder && order.status === 'IN_TRANSIT' && (
           <View style={styles.footerRowTwoBtns}>
             <TouchableOpacity
               style={styles.footerOutlineBtn}
@@ -598,9 +791,23 @@ export const OrderDetailScreen: React.FC<Props> = ({ route, navigation }) => {
             >
               <Ionicons name="checkmark-done" size={20} color="#FFFFFF" />
               <Text style={styles.footerSuccessBtnText}>
-                Confirmar Entrega ({formatCurrency(order.totalAmount)})
+                Confirmar Despacho ({formatCurrency(order.totalAmount)})
               </Text>
             </TouchableOpacity>
+          </View>
+        )}
+
+        {isClient && order.status === 'IN_TRANSIT' && (
+          <View style={[styles.completedBannerCompact, { backgroundColor: '#EFF6FF', borderColor: '#BFDBFE' }]}>
+            <Ionicons name="bicycle" size={22} color={COLORS.primary} />
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.completedTitleCompact, { color: COLORS.primary }]}>
+                Tu pedido viene en camino
+              </Text>
+              <Text style={styles.completedSubtitleCompact}>
+                {order.driverAssigned || 'Distribuidor asignado en ruta'}
+              </Text>
+            </View>
           </View>
         )}
 
@@ -646,6 +853,111 @@ export const OrderDetailScreen: React.FC<Props> = ({ route, navigation }) => {
           </View>
         )}
       </View>
+
+      {/* Modal de reasignación de conductor (Admin) */}
+      <Modal
+        visible={isDriverModalVisible}
+        animationType="slide"
+        transparent={true}
+        onRequestClose={() => setIsDriverModalVisible(false)}
+      >
+        <View style={styles.modalOverlay}>
+          <View style={styles.modalContent}>
+            <View style={styles.modalHeader}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <Ionicons name="bicycle" size={20} color={COLORS.primary} />
+                <Text style={styles.modalTitle}>Asignar conductor</Text>
+              </View>
+              <TouchableOpacity onPress={() => setIsDriverModalVisible(false)}>
+                <Ionicons name="close" size={24} color={COLORS.textSecondary} />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView style={{ maxHeight: 360 }} showsVerticalScrollIndicator={false}>
+              <Text style={{ fontSize: 12, color: COLORS.textSecondary, marginBottom: 10 }}>
+                Peso de este pedido: ~{Math.round(orderWeightKg)} kg · Rubro: {categoryConfig.label}
+              </Text>
+              {evaluatedDrivers.length === 0 ? (
+                <Text style={{ fontSize: 13, color: COLORS.textSecondary, paddingVertical: 12 }}>
+                  No hay conductores registrados en la flota.
+                </Text>
+              ) : (
+                evaluatedDrivers.map((ev) => {
+                  const drv = ev.driver;
+                  const isCurrent = order.driverAssigned === drv.name;
+                  return (
+                    <TouchableOpacity
+                      key={drv.id}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        padding: 12,
+                        borderRadius: RADIUS.md,
+                        borderWidth: 1,
+                        borderColor: !ev.eligible
+                          ? '#FECACA'
+                          : isCurrent
+                          ? COLORS.primary
+                          : '#E2E8F0',
+                        backgroundColor: !ev.eligible
+                          ? '#FEF2F2'
+                          : isCurrent
+                          ? '#EFF6FF'
+                          : '#F8FAFC',
+                        marginBottom: 8,
+                        opacity: ev.eligible ? 1 : 0.8,
+                      }}
+                      onPress={() => {
+                        if (!ev.eligible) {
+                          hapticNotification('error');
+                          Alert.alert(
+                            'Asignación restringida',
+                            `${drv.name}: ${ev.reason}. Por seguridad y capacidad, elige una unidad habilitada.`
+                          );
+                          return;
+                        }
+                        hapticNotification('success');
+                        updateOrder({
+                          ...order,
+                          driverAssigned: drv.name,
+                        });
+                        setIsDriverModalVisible(false);
+                      }}
+                      activeOpacity={0.8}
+                    >
+                      <View style={{ flex: 1 }}>
+                        <Text style={{ fontSize: 14, fontWeight: '700', color: COLORS.textPrimary }}>
+                          {drv.name}
+                        </Text>
+                        <Text style={{ fontSize: 11.5, color: COLORS.textSecondary, marginTop: 2 }}>
+                          {drv.vehicleInfo || 'Unidad'} · {Math.round(ev.currentWeightKg)}/{ev.maxWeightKg} kg
+                        </Text>
+                        {!ev.eligible && ev.reason ? (
+                          <Text style={{ fontSize: 11, fontWeight: '700', color: '#DC2626', marginTop: 3 }}>
+                            {ev.reason}
+                          </Text>
+                        ) : (
+                          <Text style={{ fontSize: 11, fontWeight: '600', color: '#047857', marginTop: 3 }}>
+                            Compatible · Quedará en {Math.round(ev.projectedWeightKg)}/{ev.maxWeightKg} kg
+                          </Text>
+                        )}
+                      </View>
+                      {isCurrent ? (
+                        <Ionicons name="checkmark-circle" size={20} color={COLORS.primary} />
+                      ) : !ev.eligible ? (
+                        <Ionicons name="ban-outline" size={19} color="#DC2626" />
+                      ) : (
+                        <Ionicons name="chevron-forward" size={18} color={COLORS.textMuted} />
+                      )}
+                    </TouchableOpacity>
+                  );
+                })
+              )}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
 
       {/* Modal de edición de pedido */}
       <Modal
@@ -712,17 +1024,23 @@ export const OrderDetailScreen: React.FC<Props> = ({ route, navigation }) => {
 
               {/* Dirección */}
               <CustomInput
-                label="Dirección de Entrega"
+                label="Dirección"
                 value={editAddress}
-                onChangeText={setEditAddress}
-                placeholder="Av. Principal 123"
+                onChangeText={(text) => {
+                  setEditAddress(text);
+                  if (editErrors.address) {
+                    setEditErrors((prev) => ({ ...prev, address: '' }));
+                  }
+                }}
+                placeholder="Av. Bolognesi 845"
                 icon="location-outline"
+                error={editErrors.address}
                 required
               />
 
               {/* Referencia */}
               <CustomInput
-                label="Referencia de Llegada"
+                label="Referencia"
                 value={editReference}
                 onChangeText={setEditReference}
                 placeholder="Frente al parque, portón verde"
@@ -731,33 +1049,39 @@ export const OrderDetailScreen: React.FC<Props> = ({ route, navigation }) => {
 
               {/* Horario Programado */}
               <CustomInput
-                label="Ventana de Horario (Ej: 11:30 AM)"
+                label="Horario"
                 value={editScheduledTime}
                 onChangeText={setEditScheduledTime}
-                placeholder="Ej. 10:30 AM - 12:00 PM"
+                placeholder="10:30 AM - 12:00 PM"
                 icon="time-outline"
               />
 
-              {/* Notas / Descripción */}
+              {/* Notas */}
               <CustomInput
-                label="Instrucciones / Descripción Especial"
+                label="Notas"
                 value={editNotes}
                 onChangeText={setEditNotes}
-                placeholder="Indicaciones para el distribuidor..."
+                placeholder="Indicaciones de entrega"
                 icon="document-text-outline"
                 multiline
                 numberOfLines={3}
               />
 
-              {/* Billete en Efectivo (Configurable solo por Admin) */}
+              {/* Billete en Efectivo */}
               {order.paymentMethod === 'CASH' && (
                 <CustomInput
-                  label="Billete con el que paga el cliente (Para cálculo de vuelto)"
+                  label="Paga con (efectivo)"
                   value={editAmountPaid}
-                  onChangeText={setEditAmountPaid}
-                  placeholder={`Ej. 50 o 100 (Total a cobrar: ${formatCurrency(order.totalAmount)})`}
+                  onChangeText={(text) => {
+                    setEditAmountPaid(text);
+                    if (editErrors.amountPaid) {
+                      setEditErrors((prev) => ({ ...prev, amountPaid: '' }));
+                    }
+                  }}
+                  placeholder={`Total: ${formatCurrency(order.totalAmount)}`}
                   icon="cash-outline"
                   keyboardType="decimal-pad"
+                  error={editErrors.amountPaid}
                 />
               )}
 
@@ -1344,6 +1668,35 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: '800',
     color: '#FFFFFF',
+  },
+  syncInfoCard: {
+    backgroundColor: COLORS.surface,
+    borderRadius: RADIUS.lg,
+    padding: SPACING.md,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    marginTop: SPACING.sm,
+  },
+  syncInfoRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  syncInfoTitle: {
+    fontSize: 12.5,
+    fontWeight: '800',
+    color: COLORS.textPrimary,
+  },
+  syncInfoSubText: {
+    fontSize: 11,
+    color: COLORS.textSecondary,
+    marginTop: 2,
+  },
+  syncInfoErrorText: {
+    fontSize: 11,
+    color: COLORS.danger,
+    marginTop: 2,
+    fontWeight: '600',
   },
 });
 
